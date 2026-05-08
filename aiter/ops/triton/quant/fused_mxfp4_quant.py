@@ -4,12 +4,16 @@ import triton
 import triton.language as tl
 from typing import Optional
 from aiter.utility import dtypes
+import aiter.ops.triton.utils._triton.arch_info as arch_info
 from aiter.ops.triton._triton_kernels.quant.fused_mxfp4_quant import (
     _fused_rms_mxfp4_quant_kernel,
     _fused_flatten_mxfp4_quant,
     _fused_reduce_act_mul_and_dynamic_mxfp4_quant_kernel,
     _fused_reduce_rms_mxfp4_quant_kernel,
     _fused_dynamic_mxfp4_quant_moe_sort_kernel,
+)
+from aiter.ops.triton._gluon_kernels.quant.fuse_mxfp4_quant import (
+    _gluon_fused_rms_mxfp4_quant
 )
 from aiter.ops.triton._triton_kernels.activation import (
     _get_activation_from_str,
@@ -30,6 +34,7 @@ def fused_rms_mxfp4_quant(
     shuffle: Optional[bool] = False,
     scale_shuffle_padding: Optional[bool] = False,
     output_unquantized_inp1=False,
+    impl: str = "auto",
 ):
     """
     This op contains several steps:
@@ -105,43 +110,97 @@ def fused_rms_mxfp4_quant(
         out2_stride_m = out2.stride(0)
 
     grid = (triton.cdiv(M, BLOCK_SIZE_M) * (2 if (x2 is not None) else 1),)
-    _fused_rms_mxfp4_quant_kernel[grid](
-        x1,
-        x1_weight,
-        x2,
-        x2_weight,
-        res1,
-        out1_fp4,
-        out1_bs,
-        out2,
-        out_res1,
-        out1,
-        x1_epsilon,
-        x2_epsilon,
-        M,
-        N1,
-        N2,
-        x1.stride(0),
-        x2_stride_m,
-        res1_stride_m,
-        out1_fp4.stride(0),
-        *out1_bs.stride(),
-        out2_stride_m,
-        out_res1_stride_m,
-        out1_stride_m,
-        BLOCK_SIZE_M=BLOCK_SIZE_M,
-        BLOCK_SIZE_N=BLOCK_SIZE_N,
-        BLOCK_SIZE_N2=BLOCK_SIZE_N2,
-        MXFP4_QUANT_BLOCK_SIZE=MXFP4_QUANT_BLOCK_SIZE,
-        HAS_SECOND_INPUT=(x2 is not None),
-        FIRST_INPUT_RES=(res1 is not None),
-        FIRST_INPUT_OUT=output_unquantized_inp1,
-        SCALE_N=SCALE_N_valid,
-        SCALE_M_PAD=(SCALE_M if use_scale_shuffle_padding else 1),
-        SCALE_N_PAD=SCALE_N,
-        SHUFFLE=shuffle,
-        SHUFFLE_PAD=use_scale_shuffle_padding,
-    )
+
+    _arch = arch_info.get_arch()
+    if impl == "auto":
+        _use_gluon = _arch == "gfx1250"
+    elif impl == "gluon":
+        if _arch != "gfx1250":
+            raise RuntimeError(
+                f"Gluon kernel requires gfx1250, current arch is {_arch!r}"
+            )
+        _use_gluon = True
+    elif impl == "triton":
+        _use_gluon = False
+    else:
+        raise ValueError(f"Unknown impl {impl!r}. Choose 'auto', 'triton', or 'gluon'")
+
+    if _use_gluon:
+        _gluon_fused_rms_mxfp4_quant[grid](
+            x1,
+            x1_weight,
+            x2,
+            x2_weight,
+            res1,
+            out1_fp4,
+            out1_bs,
+            out2,
+            out_res1,
+            out1,
+            x1_epsilon,
+            x2_epsilon,
+            M,
+            N1,
+            N2,
+            x1.stride(0),
+            x2_stride_m,
+            res1_stride_m,
+            out1_fp4.stride(0),
+            *out1_bs.stride(),
+            out2_stride_m,
+            out_res1_stride_m,
+            out1_stride_m,
+            BLOCK_SIZE_M=BLOCK_SIZE_M,
+            BLOCK_SIZE_N=BLOCK_SIZE_N,
+            BLOCK_SIZE_N2=BLOCK_SIZE_N2,
+            MXFP4_QUANT_BLOCK_SIZE=MXFP4_QUANT_BLOCK_SIZE,
+            HAS_SECOND_INPUT=(x2 is not None),
+            FIRST_INPUT_RES=(res1 is not None),
+            FIRST_INPUT_OUT=output_unquantized_inp1,
+            SCALE_N=SCALE_N_valid,
+            SCALE_M_PAD=(SCALE_M if use_scale_shuffle_padding else 1),
+            SCALE_N_PAD=SCALE_N,
+            SHUFFLE=shuffle,
+            SHUFFLE_PAD=use_scale_shuffle_padding,
+        )
+    else:
+        _fused_rms_mxfp4_quant_kernel[grid](
+            x1,
+            x1_weight,
+            x2,
+            x2_weight,
+            res1,
+            out1_fp4,
+            out1_bs,
+            out2,
+            out_res1,
+            out1,
+            x1_epsilon,
+            x2_epsilon,
+            M,
+            N1,
+            N2,
+            x1.stride(0),
+            x2_stride_m,
+            res1_stride_m,
+            out1_fp4.stride(0),
+            *out1_bs.stride(),
+            out2_stride_m,
+            out_res1_stride_m,
+            out1_stride_m,
+            BLOCK_SIZE_M=BLOCK_SIZE_M,
+            BLOCK_SIZE_N=BLOCK_SIZE_N,
+            BLOCK_SIZE_N2=BLOCK_SIZE_N2,
+            MXFP4_QUANT_BLOCK_SIZE=MXFP4_QUANT_BLOCK_SIZE,
+            HAS_SECOND_INPUT=(x2 is not None),
+            FIRST_INPUT_RES=(res1 is not None),
+            FIRST_INPUT_OUT=output_unquantized_inp1,
+            SCALE_N=SCALE_N_valid,
+            SCALE_M_PAD=(SCALE_M if use_scale_shuffle_padding else 1),
+            SCALE_N_PAD=SCALE_N,
+            SHUFFLE=shuffle,
+            SHUFFLE_PAD=use_scale_shuffle_padding,
+        )
 
     return (out1_fp4, out1_bs), out1, out2, out_res1
 

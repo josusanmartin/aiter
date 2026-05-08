@@ -22,9 +22,10 @@ from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
 from aiter.ops.quant import per_1x32_f4_quant_hip
 from aiter.utility.fp4_utils import moe_mxfp4_sort, dynamic_mxfp4_quant
 
-    # TODO: Uncomment after pytorch adds support for manual_seed
-    # torch.manual_seed(0)
 
+# TODO: Uncomment after pytorch adds support for manual_seed
+# torch.manual_seed(0)
+DEVICE_ARCH = arch_info.get_arch()
 
 def rmsnorm(input, weight, eps=1e-6):
     row_norm = input * input
@@ -159,6 +160,7 @@ def test_flatten_quant(B: int, M: int, N: int, dtype):
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("shuffle", [True, False])
 @pytest.mark.parametrize("scale_shuffle_padding", [True, False])
+@pytest.mark.parametrize("impl", ["triton", "gluon"])
 def test_fused_rms_quant(
     M: int,
     N1: int,
@@ -169,12 +171,15 @@ def test_fused_rms_quant(
     dtype,
     shuffle: bool,
     scale_shuffle_padding: bool,
+    impl: str,
 ):
-
-    if not (arch_info.is_fp4_avail()):
+    
+    if not arch_info.is_fp4_avail():
         pytest.skip("MXFP4 not supported on this architecture")
+    if impl == "gluon" and DEVICE_ARCH != "gfx1250":
+        pytest.skip(f"Gluon kernel requires gfx1250, current arch is {DEVICE_ARCH!r}")
 
-    torch.cuda.empty_cache()  # Helps avoid hangs in large tests
+    torch.cuda.empty_cache()
     x1, x2, rms1_w, rms2_w, resid1 = generate_fused_rms_quant_data(
         x1_shape=(M, N1),
         x2_shape=(M, N2),
@@ -190,46 +195,41 @@ def test_fused_rms_quant(
         )
     )
 
-    (y1_fp4_triton, y1_scales_triton), y1_triton, y2_triton, y1_res_triton = (
-        fused_rms_mxfp4_quant(
-            x1,
-            rms1_w,
-            1e-6,
-            x2,
-            rms2_w,
-            1e-6,
-            resid1,
-            shuffle=shuffle,
-            scale_shuffle_padding=scale_shuffle_padding,
-            output_unquantized_inp1=True,
-        )
+    (y1_fp4, y1_scales), y1, y2, y1_res = fused_rms_mxfp4_quant(
+        x1,
+        rms1_w,
+        1e-6,
+        x2,
+        rms2_w,
+        1e-6,
+        resid1,
+        shuffle=shuffle,
+        scale_shuffle_padding=scale_shuffle_padding,
+        output_unquantized_inp1=True,
+        impl=impl,
     )
 
-    if y1_triton is not None:
-        torch.testing.assert_close(y1_torch, y1_triton)
+    if y1 is not None:
+        torch.testing.assert_close(y1_torch, y1)
 
     if shuffle:
-        y1_scales_triton = un_shuffle_scales(
-            y1_scales_triton.view(y1_scales_triton.shape[0] // 32, -1)
-        )
+        y1_scales = un_shuffle_scales(y1_scales.view(y1_scales.shape[0] // 32, -1))
         y1_scales_torch = un_shuffle_scales(
             y1_scales_torch.view(y1_scales_torch.shape[0] // 32, -1)
         )
 
     scaleN_valid = (N1 + 31) // 32
-    y1_scales_triton = y1_scales_triton[:M, :scaleN_valid]
+    y1_scales = y1_scales[:M, :scaleN_valid]
     y1_scales_torch = y1_scales_torch[:M, :scaleN_valid]
 
-    if y2_triton is not None:
-        torch.testing.assert_close(y2_torch, y2_triton)
-
-    if y1_res_triton is not None:
-        torch.testing.assert_close(y1_res_torch, y1_res_triton)
+    if y2 is not None:
+        torch.testing.assert_close(y2_torch, y2)
+    if y1_res is not None:
+        torch.testing.assert_close(y1_res_torch, y1_res)
 
     y1_fp32_torch = convert_mxfp4_to_fp32(y1_fp4_torch, y1_scales_torch)
-    y1_fp32_triton = convert_mxfp4_to_fp32(y1_fp4_triton, y1_scales_triton)
-
-    torch.testing.assert_close(y1_fp32_torch, y1_fp32_triton)
+    y1_fp32 = convert_mxfp4_to_fp32(y1_fp4, y1_scales)
+    torch.testing.assert_close(y1_fp32_torch, y1_fp32)
 
 
 def run_torch_reduce_act_mul_mxfp4_group_quant(x, x2, activation, dtype, shuffle):
