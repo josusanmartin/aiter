@@ -13,7 +13,7 @@ from aiter.ops.triton._triton_kernels.quant.fused_mxfp4_quant import (
     _fused_dynamic_mxfp4_quant_moe_sort_kernel,
 )
 from aiter.ops.triton._gluon_kernels.quant.fuse_mxfp4_quant import (
-    _gluon_fused_rms_mxfp4_quant
+    _gluon_fused_rms_mxfp4_quant,
 )
 from aiter.ops.triton._triton_kernels.activation import (
     _get_activation_from_str,

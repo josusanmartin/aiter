@@ -22,10 +22,10 @@ from op_tests.triton_tests.gemm.basic.test_gemm_afp4wfp4 import (
 from aiter.ops.quant import per_1x32_f4_quant_hip
 from aiter.utility.fp4_utils import moe_mxfp4_sort, dynamic_mxfp4_quant
 
-
 # TODO: Uncomment after pytorch adds support for manual_seed
 # torch.manual_seed(0)
 DEVICE_ARCH = arch_info.get_arch()
+
 
 def rmsnorm(input, weight, eps=1e-6):
     row_norm = input * input
@@ -173,7 +173,7 @@ def test_fused_rms_quant(
     scale_shuffle_padding: bool,
     impl: str,
 ):
-    
+
     if not arch_info.is_fp4_avail():
         pytest.skip("MXFP4 not supported on this architecture")
     if impl == "gluon" and DEVICE_ARCH != "gfx1250":
