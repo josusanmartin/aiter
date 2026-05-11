@@ -196,6 +196,16 @@ class AiterAsmKernelFast
                                             nullptr,
                                             nullptr,
                                             nullptr);
+        // Verify registration succeeded. __hipRegisterFunction returns void so
+        // we probe via hipGetFuncBySymbol — if it returns null the runtime silently
+        // rejected the kernel (e.g. resource limits, arch mismatch). This runs
+        // once per kernel variant at init time, not on every launch.
+        hipFunction_t probe = nullptr;
+        (void)hipGetFuncBySymbol(&probe, reinterpret_cast<void*>(this));
+        AITER_CHECK(probe != nullptr,
+                    "kernel registration failed for '", kernel_name, "'. "
+                    "Possible causes: resource limits exceeded (check group_segment_fixed_size "
+                    "vs device LDS limit), architecture mismatch, or corrupted .co binary.");
     }
 
     public:
@@ -220,15 +230,8 @@ class AiterAsmKernelFast
                                      HIP_LAUNCH_PARAM_END};
         hipFunction_t kernel_func = nullptr;
         // TODO Ask runtime folks to provide an API for hipLaunchKernel with extra arg
+        // Don't error check here — registration is validated once in init().
         (void)hipGetFuncBySymbol(&kernel_func, reinterpret_cast<void*>(this));
-        // hipGetFuncBySymbol returns null without an error code when registration silently
-        // failed (e.g. group_segment_fixed_size exceeds the device's LDS limit). Catch it
-        // here so the error is actionable rather than a generic hipErrorIllegalState below.
-        AITER_CHECK(kernel_func != nullptr,
-                    "hipGetFuncBySymbol returned null — kernel registration failed. "
-                    "Likely cause: group_segment_fixed_size in the .co exceeds the "
-                    "device LDS limit (64 KB on gfx942, ~160 KB on gfx950). "
-                    "Run: strings <kernel.co> | grep group_segment_fixed_size");
 
         HIP_CALL_LAUNCH(hipModuleLaunchKernel(kernel_func,
                                        kargs.gdx,
