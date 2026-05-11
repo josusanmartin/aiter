@@ -203,9 +203,7 @@ class AiterAsmKernelFast
         hipFunction_t probe = nullptr;
         (void)hipGetFuncBySymbol(&probe, reinterpret_cast<void*>(this));
         AITER_CHECK(probe != nullptr,
-                    "kernel registration failed for '", kernel_name, "'. "
-                    "Possible causes: resource limits exceeded (check group_segment_fixed_size "
-                    "vs device LDS limit), architecture mismatch, or corrupted .co binary.");
+                    "kernel registration failed for '", kernel_name, "'.");
     }
 
     public:
