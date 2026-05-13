@@ -157,6 +157,24 @@ def _fused_qk_rmsnorm_kernel(
 _FUSED_QK_FALLBACK_M = 16384
 
 
+# Register the Python-side dispatcher as a torch custom op so that under
+# torch.compile / Inductor compilation the dispatcher is treated as an
+# opaque op with a fixed schema, and Inductor cannot mix Tensor and float
+# arg positions. Without this, the dispatcher's mixed Optional[Tensor] /
+# Tensor / float signature was folded by Inductor (Optional[Tensor]=None
+# constants elided, remaining float args re-routed positionally), landing
+# a float at the position where this function expects `q` and producing
+# `AttributeError: 'float' object has no attribute 'size'` at `q.size(0)`.
+# See issue #3172.
+#
+# The actual kernel call (`_fused_qk_rmsnorm_kernel`, decorated with
+# `@compile_ops`) and the fallback `rmsnorm` op are themselves registered
+# ops; calling them from inside this custom op is safe and incurs no
+# additional compile barrier.
+@torch.library.custom_op(
+    "aiter::fused_qk_rmsnorm_dispatcher",
+    mutates_args=("q_out", "k_out"),
+)
 def _fused_qk_rmsnorm(
     q_out: Optional[Tensor],
     q: Tensor,
@@ -183,6 +201,24 @@ def _fused_qk_rmsnorm(
         return _fused_qk_rmsnorm_kernel(
             q, q_weight, q_eps, k, k_weight, k_eps, q_out, k_out
         )
+
+
+@_fused_qk_rmsnorm.register_fake
+def _fused_qk_rmsnorm_fake(
+    q_out: Optional[Tensor],
+    q: Tensor,
+    q_weight: Tensor,
+    q_eps: float,
+    k_out: Optional[Tensor],
+    k: Tensor,
+    k_weight: Tensor,
+    k_eps: float,
+) -> tuple[Tensor, Tensor]:
+    if q_out is None:
+        q_out = torch.empty_like(q, dtype=q.dtype, device=q.device)
+    if k_out is None:
+        k_out = torch.empty_like(k, dtype=k.dtype, device=k.device)
+    return q_out, k_out
 
 
 @compile_ops("module_fused_qk_norm_rope_cache_quant_shuffle")
