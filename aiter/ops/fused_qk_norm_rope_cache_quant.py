@@ -66,6 +66,18 @@ def _fused_qk_rmsnorm_kernel(
 _FUSED_QK_FALLBACK_M = 16384
 
 
+# Register the Python-side dispatcher as a torch custom op so that under
+# torch.compile / Inductor compilation it is treated as an opaque op with
+# a fixed Tensor/float schema, and Inductor cannot mix arg positions.
+# Without registration, mixed Tensor/float signatures get folded by
+# Inductor and a float can land at the position where this function
+# expects `q`, producing `AttributeError: 'float' object has no attribute
+# 'size'` at the `q.size(0)` dispatch check below. See issue #3172.
+#
+# The actual kernel call (`_fused_qk_rmsnorm_kernel`, decorated with
+# `@compile_ops`) and the `rmsnorm2d_fwd` fallback are themselves
+# registered ops; calling them from inside this custom op is safe.
+@torch.library.custom_op("aiter::fused_qk_rmsnorm", mutates_args=())
 def fused_qk_rmsnorm(
     q: Tensor,
     q_weight: Tensor,
@@ -83,6 +95,20 @@ def fused_qk_rmsnorm(
         return _fused_qk_rmsnorm_kernel(
             q, q_weight, q_eps, k, k_weight, k_eps, None, None
         )
+
+
+@fused_qk_rmsnorm.register_fake
+def _fused_qk_rmsnorm_fake(
+    q: Tensor,
+    q_weight: Tensor,
+    q_eps: float,
+    k: Tensor,
+    k_weight: Tensor,
+    k_eps: float,
+) -> tuple[Tensor, Tensor]:
+    return torch.empty_like(q, dtype=q.dtype, device=q.device), torch.empty_like(
+        k, dtype=k.dtype, device=k.device
+    )
 
 
 @compile_ops("module_fused_qk_norm_rope_cache_quant_shuffle")
