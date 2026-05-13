@@ -157,6 +157,18 @@ def _fused_qk_rmsnorm_kernel(
 _FUSED_QK_FALLBACK_M = 16384
 
 
+# Bypass torch.compile / Dynamo on this Python-side dispatcher.
+# The dispatcher mixes Optional[Tensor] (often None) with Tensor and float
+# args. Under Inductor compilation, the mixed schema confuses arg routing:
+# Optional[Tensor]=None args get folded as compile-time constants and the
+# remaining float args end up at positions where Tensor args are expected,
+# producing `AttributeError: 'float' object has no attribute 'size'` at the
+# `q.size(0)` dispatch check below. See issue #3172.
+#
+# Disabling compile here keeps the dispatcher Python-only. The actual kernel
+# call (`_fused_qk_rmsnorm_kernel`, decorated with `@compile_ops`) and the
+# fallback `rmsnorm` op below remain torch.compile-friendly.
+@torch.compiler.disable
 def _fused_qk_rmsnorm(
     q_out: Optional[Tensor],
     q: Tensor,
