@@ -1,0 +1,2928 @@
+diff --git a/.github/scripts/atom_test.sh b/.github/scripts/atom_test.sh
+index 836485d..5914f97 100755
+--- a/.github/scripts/atom_test.sh
++++ b/.github/scripts/atom_test.sh
+@@ -4,14 +4,36 @@ set -euo pipefail
+ TYPE=${1:-launch}
+ MODEL_PATH=${2:-meta-llama/Meta-Llama-3-8B-Instruct}
+ EXTRA_ARGS=("${@:3}")
++SERVER_PORT=${ATOM_SERVER_PORT:-8000}
++for ((i=0; i<${#EXTRA_ARGS[@]}; i++)); do
++  case "${EXTRA_ARGS[$i]}" in
++    --port)
++      if (( i + 1 < ${#EXTRA_ARGS[@]} )); then
++        SERVER_PORT=${EXTRA_ARGS[$((i + 1))]}
++      fi
++      ;;
++    --port=*)
++      SERVER_PORT=${EXTRA_ARGS[$i]#--port=}
++      ;;
++  esac
++done
++SERVER_BASE_URL="http://localhost:${SERVER_PORT}"
+ 
+ 
+ if [ "$TYPE" == "launch" ]; then
+   echo ""
+   echo "========== Launching ATOM server =========="
+   # Clear stale compile cache to avoid NameError from outdated generated code
+-  echo "Clearing compile cache..."
+-  rm -rf ~/.cache/atom/*
++  if [ "${ATOM_SKIP_CACHE_CLEAR:-0}" == "1" ]; then
++    echo "Skipping compile cache clear..."
++  else
++    echo "Clearing compile cache..."
++    rm -rf ~/.cache/atom/*
++  fi
++  HEALTH_MAX_RETRIES=${ATOM_HEALTH_MAX_RETRIES:-30}
++  HEALTH_RETRY_INTERVAL=${ATOM_HEALTH_RETRY_INTERVAL:-60}
++  WARMUP_RETRIES=${ATOM_WARMUP_RETRIES:-10}
++  WARMUP_INTERVAL=${ATOM_WARMUP_INTERVAL:-30}
+   PROFILER_ARGS=""
+   if [ "${ENABLE_TORCH_PROFILER:-0}" == "1" ]; then
+     PROFILER_ARGS="--torch-profiler-dir /app/trace --mark-trace"
+@@ -31,33 +53,44 @@ if [ "$TYPE" == "launch" ]; then
+     fi
+   fi
+ 
++  ROCPROF_CMD=""
++  if [ "${ENABLE_ROCPROF_PROFILE:-0}" == "1" ]; then
++    ROCPROF_TRACE_DIR="${ATOM_ROCPROF_DIR:-/app/rocprofv3}"
++    mkdir -p "$ROCPROF_TRACE_DIR"
++    if command -v rocprofv3 &>/dev/null; then
++      ROCPROF_ARGS="${ATOM_ROCPROF_ARGS:---kernel-trace --stats -f csv -d ${ROCPROF_TRACE_DIR} -o rocprof}"
++      ROCPROF_CMD="rocprofv3 ${ROCPROF_ARGS} --"
++      echo "rocprofv3 enabled, output: ${ROCPROF_TRACE_DIR}"
++    else
++      echo "WARNING: rocprofv3 requested but command not found, skipping"
++    fi
++  fi
++
+   ATOM_SERVER_LOG="/tmp/atom_server.log"
+-  $RTL_CMD python -m atom.entrypoints.openai_server --model "$MODEL_PATH" $PROFILER_ARGS "${EXTRA_ARGS[@]}" 2>&1 | tee "$ATOM_SERVER_LOG" &
++  $RTL_CMD $ROCPROF_CMD python -m atom.entrypoints.openai_server --model "$MODEL_PATH" $PROFILER_ARGS "${EXTRA_ARGS[@]}" 2>&1 | tee "$ATOM_SERVER_LOG" &
+   atom_server_pid=$!
+ 
+   echo ""
+   echo "========== Waiting for ATOM server to start =========="
+   # Phase 1: Wait for HTTP server to be up via /health endpoint
+-  max_retries=30
+-  retry_interval=60
+   server_up=false
+-  for ((i=1; i<=max_retries; i++)); do
++  for ((i=1; i<=HEALTH_MAX_RETRIES; i++)); do
+       if ! kill -0 $atom_server_pid 2>/dev/null; then
+           echo "ATOM server process exited unexpectedly."
+           echo "Last 50 lines of server log:"
+           tail -50 "$ATOM_SERVER_LOG" 2>/dev/null || true
+           exit 1
+       fi
+-      if curl -sf http://localhost:8000/health -o /dev/null; then
++      if curl -sf "${SERVER_BASE_URL}/health" -o /dev/null; then
+           echo "ATOM server HTTP endpoint is up."
+           server_up=true
+           break
+       fi
+-      echo "Waiting for ATOM server to be ready... ($i/$max_retries)"
+-      sleep $retry_interval
++      echo "Waiting for ATOM server to be ready... ($i/$HEALTH_MAX_RETRIES)"
++      sleep $HEALTH_RETRY_INTERVAL
+   done
+   if [ "$server_up" = false ]; then
+-      echo "ATOM server did not start after $((max_retries * retry_interval)) seconds."
++      echo "ATOM server did not start after $((HEALTH_MAX_RETRIES * HEALTH_RETRY_INTERVAL)) seconds."
+       kill $atom_server_pid
+       exit 1
+   fi
+@@ -65,17 +98,15 @@ if [ "$TYPE" == "launch" ]; then
+   # Phase 2: Warmup - send a real completion request to ensure model is fully ready
+   # (CUDA graph capture, JIT compilation, etc. may still be in progress after /health returns OK)
+   echo "========== Warming up ATOM server =========="
+-  warmup_retries=10
+-  warmup_interval=30
+   warmup_done=false
+-  for ((i=1; i<=warmup_retries; i++)); do
++  for ((i=1; i<=WARMUP_RETRIES; i++)); do
+       if ! kill -0 $atom_server_pid 2>/dev/null; then
+           echo "ATOM server process exited unexpectedly during warmup."
+           echo "Last 50 lines of server log:"
+           tail -50 "$ATOM_SERVER_LOG" 2>/dev/null || true
+           exit 1
+       fi
+-      if curl -sf http://localhost:8000/v1/completions \
++      if curl -sf "${SERVER_BASE_URL}/v1/completions" \
+           -H "Content-Type: application/json" \
+           -d '{"model":"'"$MODEL_PATH"'","prompt":"hi","max_tokens":1}' \
+           -o /dev/null --max-time 120; then
+@@ -83,14 +114,19 @@ if [ "$TYPE" == "launch" ]; then
+           warmup_done=true
+           break
+       fi
+-      echo "Warmup attempt $i/$warmup_retries failed, retrying in ${warmup_interval}s..."
+-      sleep $warmup_interval
++      echo "Warmup attempt $i/$WARMUP_RETRIES failed, retrying in ${WARMUP_INTERVAL}s..."
++      sleep $WARMUP_INTERVAL
+   done
+   if [ "$warmup_done" = false ]; then
+-      echo "ATOM server warmup failed after $((warmup_retries * warmup_interval)) seconds."
++      echo "ATOM server warmup failed after $((WARMUP_RETRIES * WARMUP_INTERVAL)) seconds."
+       kill $atom_server_pid
+       exit 1
+   fi
++
++  if [ "${ATOM_KEEP_SERVER_ALIVE:-0}" == "1" ]; then
++      echo "ATOM_KEEP_SERVER_ALIVE=1, waiting on ATOM server process..."
++      wait $atom_server_pid
++  fi
+ fi
+ 
+ if [ "$TYPE" == "accuracy" ]; then
+@@ -110,7 +146,7 @@ if [ "$TYPE" == "accuracy" ]; then
+   mkdir -p accuracy_test_results
+   RESULT_FILENAME=accuracy_test_results/$(date +%Y%m%d%H%M%S).json
+   lm_eval --model local-completions \
+-          --model_args model="$MODEL_PATH",base_url=http://localhost:8000/v1/completions,num_concurrent=65,max_retries=3,tokenized_requests=False,trust_remote_code=True \
++          --model_args model="$MODEL_PATH",base_url=${SERVER_BASE_URL}/v1/completions,num_concurrent=65,max_retries=3,tokenized_requests=False,trust_remote_code=True \
+           --tasks gsm8k \
+           --num_fewshot 3 \
+           --output_path "${RESULT_FILENAME}"
+@@ -182,7 +218,7 @@ if [ "$TYPE" == "benchmark" ]; then
+     echo "Profiling enabled via --profile flag"
+   fi
+   python -m atom.benchmarks.benchmark_serving \
+-    --model=$MODEL_PATH --backend=vllm --base-url="http://localhost:8000" \
++    --model=$MODEL_PATH --backend=vllm --base-url="${SERVER_BASE_URL}" \
+     --dataset-name=random \
+     --random-input-len=$ISL --random-output-len=$OSL --random-range-ratio=$RANDOM_RANGE_RATIO \
+     --max-concurrency=$CONC \
+@@ -217,4 +253,4 @@ with open(result_path, "w", encoding="utf-8") as f:
+     json.dump(d, f, indent=2)
+ PY
+   fi
+-fi
+\ No newline at end of file
++fi
+diff --git a/atom/entrypoints/openai/api_server.py b/atom/entrypoints/openai/api_server.py
+index fbf3740..ce35920 100644
+--- a/atom/entrypoints/openai/api_server.py
++++ b/atom/entrypoints/openai/api_server.py
+@@ -16,10 +16,13 @@ import argparse
+ import asyncio
+ import json
+ import logging
++import os
+ import time
++import traceback
+ import uuid
+ from asyncio import AbstractEventLoop
+ from contextlib import asynccontextmanager
++from pathlib import Path
+ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+ 
+ import uvicorn
+@@ -63,6 +66,57 @@ _request_start_times: Dict[str, float] = {}
+ _request_logger: Optional[logging.Logger] = None
+ 
+ 
++def _fatal_trace_dir() -> Path:
++    root = os.environ.get("ATOM_FATAL_TRACE_DIR")
++    if root:
++        path = Path(root)
++    else:
++        path = Path(os.environ.get("HOME", "/tmp")) / "atom_fatal_traces"
++    path.mkdir(parents=True, exist_ok=True)
++    return path
++
++
++def _api_server_phase_path() -> Path:
++    return _fatal_trace_dir() / "api_server.phase"
++
++
++def _api_server_fatal_path() -> Path:
++    return _fatal_trace_dir() / "api_server.fatal"
++
++
++def _write_api_server_phase(phase: str) -> None:
++    _api_server_phase_path().write_text(f"{phase}\n")
++
++
++def _write_api_server_fatal(exc: BaseException) -> None:
++    phase_path = _api_server_phase_path()
++    phase = phase_path.read_text().strip() if phase_path.exists() else "unknown"
++    _api_server_fatal_path().write_text(
++        "\n".join(
++            [
++                "label=api_server",
++                f"pid={os.getpid()}",
++                f"phase={phase}",
++                f"exception_type={type(exc).__name__}",
++                f"exception={exc}",
++                "",
++                traceback.format_exc(),
++            ]
++        )
++    )
++
++
++def _append_api_server_trace(name: str, lines: List[str]) -> Path:
++    path = _fatal_trace_dir() / name
++    timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
++    with path.open("a") as f:
++        f.write(f"[{timestamp}]\n")
++        for line in lines:
++            f.write(f"{line}\n")
++        f.write("\n")
++    return path
++
++
+ # ============================================================================
+ # Request/Response Logging
+ # ============================================================================
+@@ -174,7 +228,32 @@ async def generate_async(
+         )
+ 
+     seq = await loop.run_in_executor(None, do_preprocess)
+-    engine.core_mgr.add_request([seq])
++    _append_api_server_trace(
++        "api_server.requests.log",
++        [
++            "event=generate_async_preprocess_done",
++            f"request_id={request_id}",
++            f"seq_id={seq.id}",
++            f"prompt_len_chars={len(prompt)}",
++            f"seq_num_prompt_tokens={getattr(seq, 'num_prompt_tokens', 'unknown')}",
++            f"api_phase={_api_server_phase_path().read_text().strip() if _api_server_phase_path().exists() else 'unknown'}",
++        ],
++    )
++    try:
++        engine.core_mgr.add_request([seq])
++    except Exception as e:
++        _append_api_server_trace(
++            "api_server.requests.log",
++            [
++                "event=generate_async_add_request_failed",
++                f"request_id={request_id}",
++                f"seq_id={seq.id}",
++                f"exception_type={type(e).__name__}",
++                f"exception={e}",
++                traceback.format_exc(),
++            ],
++        )
++        raise
+ 
+     while True:
+         item = await token_queue.get()
+@@ -255,7 +334,32 @@ async def setup_streaming_request(
+     seq_id = seq.id
+ 
+     logger.info(f"API: Created request_id={request_id}, seq_id={seq_id}")
+-    engine.core_mgr.add_request([seq])
++    _append_api_server_trace(
++        "api_server.requests.log",
++        [
++            "event=setup_streaming_request_preprocess_done",
++            f"request_id={request_id}",
++            f"seq_id={seq_id}",
++            f"prompt_len_chars={len(prompt)}",
++            f"seq_num_prompt_tokens={getattr(seq, 'num_prompt_tokens', 'unknown')}",
++            f"api_phase={_api_server_phase_path().read_text().strip() if _api_server_phase_path().exists() else 'unknown'}",
++        ],
++    )
++    try:
++        engine.core_mgr.add_request([seq])
++    except Exception as e:
++        _append_api_server_trace(
++            "api_server.requests.log",
++            [
++                "event=setup_streaming_request_add_request_failed",
++                f"request_id={request_id}",
++                f"seq_id={seq_id}",
++                f"exception_type={type(e).__name__}",
++                f"exception={e}",
++                traceback.format_exc(),
++            ],
++        )
++        raise
+ 
+     return seq_id, stream_queue
+ 
+@@ -280,11 +384,16 @@ def cleanup_streaming_request(request_id: str, seq_id: int) -> None:
+ @asynccontextmanager
+ async def lifespan(app: FastAPI):
+     """Lifespan context manager for startup and shutdown."""
++    _write_api_server_phase("lifespan_enter")
+     logger.info("Server started successfully and ready to accept requests")
+-    yield
+-    logger.info("Server shutting down, releasing resources...")
+-    if engine is not None:
+-        engine.close()
++    try:
++        yield
++    finally:
++        _write_api_server_phase("lifespan_exit")
++        logger.info("Server shutting down, releasing resources...")
++        if engine is not None:
++            engine.close()
++        _write_api_server_phase("lifespan_closed")
+ 
+ 
+ app = FastAPI(title="ATOM OpenAI API Server", lifespan=lifespan)
+@@ -473,7 +582,24 @@ async def list_models():
+ @app.get("/health")
+ async def health():
+     """Health check endpoint."""
+-    return {"status": "ok"}
++    if engine is None or not hasattr(engine, "core_mgr"):
++        return JSONResponse(
++            status_code=503,
++            content={"status": "error", "detail": "engine is not initialized"},
++        )
++
++    health_snapshot = engine.core_mgr.health_snapshot()
++    if not health_snapshot["request_ready"]:
++        return JSONResponse(
++            status_code=503,
++            content={
++                "status": "error",
++                "detail": "engine core is not request-ready",
++                "engine": health_snapshot,
++            },
++        )
++
++    return {"status": "ok", "engine": health_snapshot}
+ 
+ 
+ @app.post("/start_profile")
+@@ -515,78 +641,91 @@ async def stop_profile():
+ def main():
+     """Main entry point for the server."""
+     global engine, tokenizer, model_name, default_chat_template_kwargs, _request_logger
+-
+-    parser = argparse.ArgumentParser(description="ATOM OpenAI API Server")
+-    EngineArgs.add_cli_args(parser)
+-    parser.add_argument("--host", type=str, default=DEFAULT_HOST, help="Server host")
+-    parser.add_argument(
+-        "--server-port",
+-        type=int,
+-        default=DEFAULT_PORT,
+-        help="Server port (note: --port is used for internal engine communication)",
+-    )
+-    parser.add_argument(
+-        "--default-chat-template-kwargs",
+-        type=str,
+-        default=None,
+-        help=(
+-            "Default kwargs for chat template rendering (JSON string). "
+-            "Merged with per-request chat_template_kwargs (request wins). "
+-            "Example: '{\"enable_thinking\": false}'"
+-        ),
+-    )
+-    parser.add_argument(
+-        "--request-log",
+-        type=str,
+-        default=None,
+-        help="Path to JSONL file for logging all API requests and responses (debug)",
+-    )
+-    args = parser.parse_args()
+-
+-    if args.request_log:
+-        _request_logger = logging.getLogger("atom.request_log")
+-        _request_logger.setLevel(logging.INFO)
+-        _request_logger.propagate = False
+-        fh = logging.FileHandler(args.request_log, mode="a")
+-        fh.setFormatter(logging.Formatter("%(message)s"))
+-        _request_logger.addHandler(fh)
+-        logger.info(f"Request logging enabled: {args.request_log}")
+-
+-    if args.default_chat_template_kwargs:
+-        default_chat_template_kwargs = json.loads(args.default_chat_template_kwargs)
+-        logger.info(f"Default chat template kwargs: {default_chat_template_kwargs}")
+-
+-    logger.info(f"Loading tokenizer from {args.model}...")
+-    tokenizer = _load_tokenizer(args.model, args.trust_remote_code)
+-    model_name = args.model
+-
+-    logger.info(f"Initializing engine with model {args.model}...")
+-    engine_args = EngineArgs.from_cli_args(args)
+-    engine = engine_args.create_engine(tokenizer=tokenizer)
+-
+-    import signal
+-
+-    def _sigint_handler(signum, frame):
+-        logger.info("Received SIGINT, shutting down engine...")
+-        engine.close()
+-        import psutil
+-
+-        try:
+-            current = psutil.Process()
+-            children = current.children(recursive=True)
+-            psutil.wait_procs(children, timeout=2)
+-            alive = [c for c in children if c.is_running()]
+-            for c in alive:
+-                c.kill()
+-        except psutil.NoSuchProcess:
+-            pass
+-        logger.info("Engine shutdown complete.")
+-        raise SystemExit(0)
+-
+-    signal.signal(signal.SIGINT, _sigint_handler)
+-
+-    logger.info(f"Starting server on {args.host}:{args.server_port}...")
+-    uvicorn.run(app, host=args.host, port=args.server_port)
++    try:
++        _write_api_server_phase("main_enter")
++        parser = argparse.ArgumentParser(description="ATOM OpenAI API Server")
++        EngineArgs.add_cli_args(parser)
++        parser.add_argument("--host", type=str, default=DEFAULT_HOST, help="Server host")
++        parser.add_argument(
++            "--server-port",
++            type=int,
++            default=DEFAULT_PORT,
++            help="Server port (note: --port is used for internal engine communication)",
++        )
++        parser.add_argument(
++            "--default-chat-template-kwargs",
++            type=str,
++            default=None,
++            help=(
++                "Default kwargs for chat template rendering (JSON string). "
++                "Merged with per-request chat_template_kwargs (request wins). "
++                "Example: '{\"enable_thinking\": false}'"
++            ),
++        )
++        parser.add_argument(
++            "--request-log",
++            type=str,
++            default=None,
++            help="Path to JSONL file for logging all API requests and responses (debug)",
++        )
++        args = parser.parse_args()
++        _write_api_server_phase("args_parsed")
++
++        if args.request_log:
++            _request_logger = logging.getLogger("atom.request_log")
++            _request_logger.setLevel(logging.INFO)
++            _request_logger.propagate = False
++            fh = logging.FileHandler(args.request_log, mode="a")
++            fh.setFormatter(logging.Formatter("%(message)s"))
++            _request_logger.addHandler(fh)
++            logger.info(f"Request logging enabled: {args.request_log}")
++
++        if args.default_chat_template_kwargs:
++            default_chat_template_kwargs = json.loads(args.default_chat_template_kwargs)
++            logger.info(f"Default chat template kwargs: {default_chat_template_kwargs}")
++
++        _write_api_server_phase("tokenizer_load_start")
++        logger.info(f"Loading tokenizer from {args.model}...")
++        tokenizer = _load_tokenizer(args.model, args.trust_remote_code)
++        model_name = args.model
++        _write_api_server_phase("tokenizer_load_done")
++
++        logger.info(f"Initializing engine with model {args.model}...")
++        engine_args = EngineArgs.from_cli_args(args)
++        _write_api_server_phase("engine_create_start")
++        engine = engine_args.create_engine(tokenizer=tokenizer)
++        _write_api_server_phase("engine_create_done")
++
++        import signal
++
++        def _sigint_handler(signum, frame):
++            _write_api_server_phase("sigint_shutdown")
++            logger.info("Received SIGINT, shutting down engine...")
++            engine.close()
++            import psutil
++
++            try:
++                current = psutil.Process()
++                children = current.children(recursive=True)
++                psutil.wait_procs(children, timeout=2)
++                alive = [c for c in children if c.is_running()]
++                for c in alive:
++                    c.kill()
++            except psutil.NoSuchProcess:
++                pass
++            logger.info("Engine shutdown complete.")
++            raise SystemExit(0)
++
++        signal.signal(signal.SIGINT, _sigint_handler)
++
++        _write_api_server_phase("uvicorn_start")
++        logger.info(f"Starting server on {args.host}:{args.server_port}...")
++        uvicorn.run(app, host=args.host, port=args.server_port)
++        _write_api_server_phase("uvicorn_return")
++    except BaseException as e:
++        if not (isinstance(e, SystemExit) and getattr(e, "code", None) in (0, None)):
++            _write_api_server_fatal(e)
++        raise
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/atom/model_engine/async_proc.py b/atom/model_engine/async_proc.py
+index 739a2b4..21b1e15 100644
+--- a/atom/model_engine/async_proc.py
++++ b/atom/model_engine/async_proc.py
+@@ -261,15 +261,44 @@ class AsyncIOProcManager:
+ 
+         def monitor_engine_cores():
+             sentinels = [proc.sentinel for proc in procs]
+-            died = multiprocessing.connection.wait(sentinels)
+-            _self = self_ref()
+-            if not _self or not _self.keep_monitoring:
++            while self.keep_monitoring:
++                died = multiprocessing.connection.wait(sentinels, timeout=1)
++                if not died:
++                    continue
++                _self = self_ref()
++                if not _self or not _self.keep_monitoring:
++                    return
++                dead_sentinel = died[0]
++                proc = next(
++                    (proc for proc in procs if proc.sentinel == dead_sentinel), None
++                )
++                if proc is None:
++                    continue
++                proc.join(timeout=0)
++                # A readable sentinel is not enough by itself here. During the
++                # startup-to-serving transition we can observe sentinel activity
++                # while the child is still alive and has not published an
++                # exitcode yet. Treat only a confirmed dead process as fatal.
++                if proc.is_alive():
++                    logger.debug(
++                        f"{self.label}: ignoring transient sentinel readiness for "
++                        f"[{proc.name}] because the proc is still alive"
++                    )
++                    continue
++                if proc.exitcode is None:
++                    proc.join(timeout=0.1)
++                if proc.exitcode is None:
++                    logger.debug(
++                        f"{self.label}: ignoring sentinel readiness for "
++                        f"[{proc.name}] because exitcode is still unavailable"
++                    )
++                    continue
++                logger.error(
++                    f"{self.label}: [{proc.name}] proc died unexpectedly with "
++                    f"exitcode={proc.exitcode}, shutting down.",
++                )
++                _self.exit()
+                 return
+-            proc_name = next(proc.name for proc in procs if proc.sentinel == died[0])
+-            logger.error(
+-                f"{self.label}: [{proc_name}] proc died unexpectedly, shutting down.",
+-            )
+-            _self.exit()
+ 
+         Thread(
+             target=monitor_engine_cores, daemon=True, name=f"{self.runner_label}Monitor"
+diff --git a/atom/model_engine/engine_core_mgr.py b/atom/model_engine/engine_core_mgr.py
+index 60ca7f4..2cf56a9 100644
+--- a/atom/model_engine/engine_core_mgr.py
++++ b/atom/model_engine/engine_core_mgr.py
+@@ -4,9 +4,13 @@
+ import asyncio
+ import logging
+ import multiprocessing
++import os
+ import pickle
+ import queue
++import time
++import traceback
+ import weakref
++from pathlib import Path
+ from threading import Thread
+ from typing import List
+ 
+@@ -25,6 +29,112 @@ from atom.utils import (
+ logger = logging.getLogger("atom")
+ 
+ 
++def _fatal_trace_dir() -> Path:
++    root = os.environ.get("ATOM_FATAL_TRACE_DIR")
++    if root:
++        path = Path(root)
++    else:
++        path = Path(os.environ.get("HOME", "/tmp")) / "atom_fatal_traces"
++    path.mkdir(parents=True, exist_ok=True)
++    return path
++
++
++def _engine_core_fatal_path(dp_rank: int) -> Path:
++    return _fatal_trace_dir() / f"dp{dp_rank}_engine_core.fatal"
++
++
++def _engine_core_phase_path(dp_rank: int) -> Path:
++    return _fatal_trace_dir() / f"dp{dp_rank}_engine_core.phase"
++
++
++def _core_mgr_event_path(dp_rank: int, event: str) -> Path:
++    return _fatal_trace_dir() / f"dp{dp_rank}_core_mgr.{event}"
++
++
++def _tail_lines(path: Path, limit: int = 20) -> list[str]:
++    try:
++        return path.read_text().splitlines()[-limit:]
++    except Exception:
++        return ["<unreadable>"]
++
++
++def _collect_rank_debug_lines(dp_rank: int) -> list[str]:
++    detail = []
++    phase_path = _engine_core_phase_path(dp_rank)
++    if phase_path.exists():
++        try:
++            detail.append(f"phase={phase_path.read_text().strip() or 'unknown'}")
++        except Exception:
++            detail.append("phase=<unreadable>")
++    fatal_path = _engine_core_fatal_path(dp_rank)
++    if fatal_path.exists():
++        detail.append(f"engine_core_fatal={fatal_path}")
++        detail.extend(_tail_lines(fatal_path))
++    for runner_fatal in sorted(_fatal_trace_dir().glob(f"dp{dp_rank}_tp*_*.fatal")):
++        detail.append(f"runner_fatal={runner_fatal}")
++        detail.extend(_tail_lines(runner_fatal))
++    return detail
++
++
++def _write_core_mgr_event(dp_rank: int, event: str, lines: list[str]) -> Path:
++    path = _core_mgr_event_path(dp_rank, event)
++    path.write_text("\n".join([f"dp_rank={dp_rank}", f"event={event}", *lines]) + "\n")
++    return path
++
++
++def _append_core_mgr_trace(name: str, lines: list[str]) -> Path:
++    path = _fatal_trace_dir() / name
++    timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
++    with path.open("a") as f:
++        f.write(f"[{timestamp}]\n")
++        for line in lines:
++            f.write(f"{line}\n")
++        f.write("\n")
++    return path
++
++
++def _format_socket_value(value) -> str:
++    if isinstance(value, bytes):
++        return value.decode("utf-8", errors="replace")
++    return str(value)
++
++
++def _safe_proc_pid(proc, default=None):
++    if proc is None:
++        return default
++    try:
++        return proc.pid
++    except (ValueError, AssertionError, OSError) as e:
++        return f"<{type(e).__name__}:{e}>"
++
++
++def _safe_proc_is_alive(proc, default=False):
++    if proc is None:
++        return default
++    try:
++        return proc.is_alive()
++    except (ValueError, AssertionError, OSError):
++        return default
++
++
++def _safe_proc_exitcode(proc, default=None):
++    if proc is None:
++        return default
++    try:
++        return proc.exitcode
++    except (ValueError, AssertionError, OSError):
++        return default
++
++
++def _safe_proc_sentinel(proc, default=None):
++    if proc is None:
++        return default
++    try:
++        return proc.sentinel
++    except (ValueError, AssertionError, OSError):
++        return default
++
++
+ class CoreManager:
+     def __init__(self, config: Config):
+         self.label = "Engine Core Mgr"
+@@ -130,6 +240,8 @@ class CoreManager:
+                     )
+                     output_thread.start()
+                     self.output_threads.append(output_thread)
++                self._engine_core_monitor = self._create_engine_core_monitor()
++                self._engine_core_monitor.start()
+ 
+             finally:
+                 if self.finished_procs():
+@@ -154,6 +266,109 @@ class CoreManager:
+         self._output_handler_task = None
+         self._asyncio_mode = config.asyncio_mode
+ 
++    def _collect_core_mgr_snapshot(self) -> list[str]:
++        lines = [
++            f"core_mgr.closed={self._closed}",
++            f"core_mgr.local_engine_count={self.local_engine_count}",
++            f"core_mgr.rr_counter={self._rr_counter}",
++            f"core_mgr.outputs_queue_size={self.outputs_queue.qsize()}",
++            f"core_mgr.stream_outputs_queue_size={self.stream_outputs_queue.qsize()}",
++        ]
++        for dp_rank in range(self.local_engine_count):
++            proc = (
++                self.engine_core_processes[dp_rank]
++                if dp_rank < len(self.engine_core_processes)
++                else None
++            )
++            socket = self.input_sockets[dp_rank] if dp_rank < len(self.input_sockets) else None
++            identity = (
++                self.engine_core_identities[dp_rank]
++                if dp_rank < len(self.engine_core_identities)
++                else None
++            )
++            lines.append(f"dp{dp_rank}.proc_pid={_safe_proc_pid(proc)}")
++            lines.append(
++                f"dp{dp_rank}.proc_alive={_safe_proc_is_alive(proc, default='<closed>')}"
++            )
++            lines.append(
++                f"dp{dp_rank}.proc_exitcode={_safe_proc_exitcode(proc, default='<closed>')}"
++            )
++            lines.append(f"dp{dp_rank}.identity={_format_socket_value(identity)}")
++            if socket is None:
++                lines.append(f"dp{dp_rank}.socket_present=False")
++                continue
++            lines.append(f"dp{dp_rank}.socket_present=True")
++            lines.append(f"dp{dp_rank}.socket_closed={socket.closed}")
++            if not socket.closed:
++                try:
++                    endpoint = socket.getsockopt(zmq.LAST_ENDPOINT)
++                    lines.append(
++                        f"dp{dp_rank}.socket_endpoint={_format_socket_value(endpoint)}"
++                    )
++                except Exception as e:
++                    lines.append(f"dp{dp_rank}.socket_endpoint_error={e}")
++                try:
++                    events = socket.getsockopt(zmq.EVENTS)
++                    lines.append(f"dp{dp_rank}.socket_events={events}")
++                except Exception as e:
++                    lines.append(f"dp{dp_rank}.socket_events_error={e}")
++            lines.extend(
++                f"dp{dp_rank}.{line}" for line in _collect_rank_debug_lines(dp_rank)
++            )
++        return lines
++
++    def _send_to_dp_rank(
++        self,
++        dp_rank: int,
++        request_type: EngineCoreRequestType,
++        payload,
++        trace_name: str,
++    ) -> None:
++        socket = self.input_sockets[dp_rank]
++        if socket.closed:
++            trace_path = _append_core_mgr_trace(
++                "core_mgr.socket_error.log",
++                [
++                    f"event={trace_name}",
++                    f"dp_rank={dp_rank}",
++                    f"request_type={request_type}",
++                    "exception_type=RuntimeError",
++                    "exception=engine core input socket is already closed",
++                    *self._collect_core_mgr_snapshot(),
++                ],
++            )
++            raise RuntimeError(
++                f"{self.label}: DP rank {dp_rank} input socket is closed; "
++                f"trace at {trace_path}"
++            )
++        try:
++            socket.send_multipart(
++                [
++                    self.engine_core_identities[dp_rank],
++                    pickle.dumps((request_type, payload)),
++                ],
++                copy=False,
++            )
++        except Exception as e:
++            trace_path = _append_core_mgr_trace(
++                "core_mgr.socket_error.log",
++                [
++                    f"event={trace_name}",
++                    f"dp_rank={dp_rank}",
++                    f"request_type={request_type}",
++                    f"exception_type={type(e).__name__}",
++                    f"exception={e}",
++                    traceback.format_exc(),
++                    *self._collect_core_mgr_snapshot(),
++                ],
++            )
++            logger.error(
++                f"{self.label}: failed to send {request_type} to DP rank {dp_rank}; "
++                f"trace at {trace_path}",
++                exc_info=True,
++            )
++            raise
++
+     def _wait_for_all_ready_signals(self):
+         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
+         poller = zmq.Poller()
+@@ -218,8 +433,18 @@ class CoreManager:
+                     obj = output_socket.recv(copy=False)
+                     request_type, data = pickle.loads(obj)
+                     if request_type == EngineCoreRequestType.SHUTDOWN:
+-                        logger.debug(
+-                            f"{self.label} (DP {dp_rank}): output thread receive SHUTDOWN request"
++                        detail = [
++                            *_collect_rank_debug_lines(dp_rank),
++                            *self._collect_core_mgr_snapshot(),
++                        ]
++                        event_path = _write_core_mgr_event(
++                            dp_rank, "shutdown", detail
++                        )
++                        extra = f"\n" + "\n".join(detail) if detail else ""
++                        logger.error(
++                            f"{self.label} (DP {dp_rank}): output thread received "
++                            f"SHUTDOWN request after readiness; event trace at "
++                            f"{event_path}{extra}"
+                         )
+                         self._shutdown_engine_core_rank(dp_rank)
+                         break
+@@ -266,6 +491,65 @@ class CoreManager:
+             daemon=True,
+         )
+ 
++    def _create_engine_core_monitor(self) -> Thread:
++        def monitor_engine_cores():
++            sentinels = [
++                sentinel
++                for proc in self.engine_core_processes
++                if (sentinel := _safe_proc_sentinel(proc)) is not None
++            ]
++            while not self._closed and sentinels:
++                died = multiprocessing.connection.wait(sentinels, timeout=1)
++                if not died or self._closed:
++                    continue
++                dead_sentinel = died[0]
++                for dp_rank, proc in enumerate(self.engine_core_processes):
++                    if proc is None or _safe_proc_sentinel(proc) != dead_sentinel:
++                        continue
++                    proc.join(timeout=0)
++                    # A readable sentinel is not sufficient on its own here.
++                    # During startup-to-serving transitions we can observe the
++                    # sentinel in a state where the process is still alive and
++                    # exitcode has not been set yet. Closing the core manager
++                    # in that transient state strands the API server with live
++                    # /health but closed request sockets.
++                    if _safe_proc_is_alive(proc):
++                        logger.debug(
++                            f"{self.label}: Ignoring transient sentinel readiness "
++                            f"for DP rank {dp_rank}; process is still alive"
++                        )
++                        continue
++                    if _safe_proc_exitcode(proc) is None:
++                        proc.join(timeout=0.1)
++                    exitcode = _safe_proc_exitcode(proc)
++                    if exitcode is None:
++                        logger.debug(
++                            f"{self.label}: Ignoring sentinel readiness for DP rank "
++                            f"{dp_rank}; exitcode is still unavailable"
++                        )
++                        continue
++                    detail = [
++                        f"exitcode={exitcode}",
++                        *_collect_rank_debug_lines(dp_rank),
++                        *self._collect_core_mgr_snapshot(),
++                    ]
++                    event_path = _write_core_mgr_event(
++                        dp_rank, "unexpected_exit", detail
++                    )
++                    logger.error(
++                        f"{self.label}: DP rank {dp_rank} engine core died "
++                        f"unexpectedly after readiness; event trace at {event_path}\n"
++                        + "\n".join(detail)
++                    )
++                    self.close(reason=f"monitor_unexpected_exit_dp{dp_rank}")
++                    return
++
++        return Thread(
++            target=monitor_engine_cores,
++            name="EngineCoreMonitor",
++            daemon=True,
++        )
++
+     def _ensure_output_handler_task(self):
+         if self._asyncio_mode and self._output_handler_task is None:
+             try:
+@@ -307,13 +591,24 @@ class CoreManager:
+             raise seqs
+         return seqs
+ 
+-    def close(self):
++    def close(self, reason: str | None = None):
+         if self._closed:
+             return
+         self._closed = True
+ 
++        trace_path = _append_core_mgr_trace(
++            "core_mgr.close.log",
++            [
++                f"reason={reason or 'unspecified'}",
++                "close_stack=",
++                *[line.rstrip("\n") for line in traceback.format_stack()],
++                *self._collect_core_mgr_snapshot(),
++            ],
++        )
++
+         logger.info(
+-            f"{self.label}: Shutting down all {self.local_engine_count} EngineCores"
++            f"{self.label}: Shutting down all {self.local_engine_count} EngineCores "
++            f"(trace at {trace_path})"
+         )
+ 
+         for dp_rank in range(self.local_engine_count):
+@@ -345,22 +640,22 @@ class CoreManager:
+ 
+         deadline = time.monotonic() + 5
+         for proc in self.engine_core_processes:
+-            if proc is not None and proc.is_alive():
++            if proc is not None and _safe_proc_is_alive(proc):
+                 remaining = max(deadline - time.monotonic(), 0)
+                 proc.join(timeout=remaining)
+ 
+         # Terminate any that are still alive.
+         for proc in self.engine_core_processes:
+-            if proc is not None and proc.is_alive():
++            if proc is not None and _safe_proc_is_alive(proc):
+                 proc.terminate()
+         for proc in self.engine_core_processes:
+-            if proc is not None and proc.is_alive():
++            if proc is not None and _safe_proc_is_alive(proc):
+                 proc.join(timeout=1)
+ 
+         # Final join + close to release sentinel semaphores
+         for proc in self.engine_core_processes:
+             if proc is not None:
+-                if proc.is_alive():
++                if _safe_proc_is_alive(proc):
+                     proc.kill()
+                 proc.join(timeout=1)
+                 try:
+@@ -374,6 +669,34 @@ class CoreManager:
+         logger.debug(
+             f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
+         )
++        if not self.is_request_ready():
++            trace_path = _append_core_mgr_trace(
++                "core_mgr.socket_error.log",
++                [
++                    "event=add_request_not_ready",
++                    "exception_type=RuntimeError",
++                    "exception=engine core manager is not request-ready",
++                    *self._collect_core_mgr_snapshot(),
++                ],
++            )
++            raise RuntimeError(
++                f"{self.label}: engine core is not request-ready; trace at {trace_path}"
++            )
++        _append_core_mgr_trace(
++            "core_mgr.requests.log",
++            [
++                f"event=add_request",
++                f"seq_ids={[seq.id for seq in seqs]}",
++                *[
++                    (
++                        f"seq.{seq.id}.prompt_tokens="
++                        f"{getattr(seq, 'num_prompt_tokens', 'unknown')}"
++                    )
++                    for seq in seqs
++                ],
++                *self._collect_core_mgr_snapshot(),
++            ],
++        )
+         # Register callbacks before sending to engine core
+         for seq in seqs:
+             if seq.stream_callback is not None:
+@@ -382,12 +705,8 @@ class CoreManager:
+         if self.local_engine_count == 1:
+             # Single DP rank, send all requests
+             logger.debug(f"{self.label}: Add {len(seqs)} requests to DP rank 0")
+-            self.input_sockets[0].send_multipart(
+-                [
+-                    self.engine_core_identities[0],
+-                    pickle.dumps((EngineCoreRequestType.ADD, seqs)),
+-                ],
+-                copy=False,
++            self._send_to_dp_rank(
++                0, EngineCoreRequestType.ADD, seqs, "add_request_single"
+             )
+         else:
+             # DP ranks, round-robin with counter for load balancing for atom server
+@@ -402,12 +721,11 @@ class CoreManager:
+                     logger.debug(
+                         f"{self.label}: Add {len(rank_seqs)} requests to DP rank {dp_rank}"
+                     )
+-                    self.input_sockets[dp_rank].send_multipart(
+-                        [
+-                            self.engine_core_identities[dp_rank],
+-                            pickle.dumps((EngineCoreRequestType.ADD, rank_seqs)),
+-                        ],
+-                        copy=False,
++                    self._send_to_dp_rank(
++                        dp_rank,
++                        EngineCoreRequestType.ADD,
++                        rank_seqs,
++                        "add_request_round_robin",
+                     )
+ 
+     def get_stream_outputs(self):
+@@ -423,23 +741,21 @@ class CoreManager:
+                 logger.debug(
+                     f"{self.label}: Send utility command '{cmd}' to DP rank {rank}"
+                 )
+-                self.input_sockets[rank].send_multipart(
+-                    [
+-                        self.engine_core_identities[rank],
+-                        pickle.dumps((EngineCoreRequestType.UTILITY, {"cmd": cmd})),
+-                    ],
+-                    copy=False,
++                self._send_to_dp_rank(
++                    rank,
++                    EngineCoreRequestType.UTILITY,
++                    {"cmd": cmd},
++                    "send_utility_command_all",
+                 )
+         else:
+             logger.debug(
+                 f"{self.label}: Send utility command '{cmd}' to DP rank {dp_rank}"
+             )
+-            self.input_sockets[dp_rank].send_multipart(
+-                [
+-                    self.engine_core_identities[dp_rank],
+-                    pickle.dumps((EngineCoreRequestType.UTILITY, {"cmd": cmd})),
+-                ],
+-                copy=False,
++            self._send_to_dp_rank(
++                dp_rank,
++                EngineCoreRequestType.UTILITY,
++                {"cmd": cmd},
++                "send_utility_command_single",
+             )
+ 
+     def _shutdown_engine_core_rank(self, dp_rank: int):
+@@ -447,16 +763,15 @@ class CoreManager:
+             return
+ 
+         process = self.engine_core_processes[dp_rank]
+-        if process is not None and process.is_alive():
++        if process is not None and _safe_proc_is_alive(process):
+             try:
+                 input_socket = self.input_sockets[dp_rank]
+                 if not input_socket.closed:
+-                    input_socket.send_multipart(
+-                        [
+-                            self.engine_core_identities[dp_rank],
+-                            pickle.dumps((EngineCoreRequestType.SHUTDOWN, None)),
+-                        ],
+-                        copy=False,
++                    self._send_to_dp_rank(
++                        dp_rank,
++                        EngineCoreRequestType.SHUTDOWN,
++                        None,
++                        "shutdown_engine_core_rank",
+                     )
+                     logger.debug(f"{self.label}: Sent shutdown to DP rank {dp_rank}")
+             except Exception as e:
+@@ -475,12 +790,37 @@ class CoreManager:
+ 
+     def is_alive(self):
+         return any(
+-            proc is not None and proc.is_alive() for proc in self.engine_core_processes
++            proc is not None and _safe_proc_is_alive(proc)
++            for proc in self.engine_core_processes
+         )
+ 
++    def is_request_ready(self):
++        return (
++            not self._closed
++            and len(self.engine_core_processes) == self.local_engine_count
++            and len(self.input_sockets) == self.local_engine_count
++            and all(
++                proc is not None and _safe_proc_is_alive(proc)
++                for proc in self.engine_core_processes
++            )
++            and all(not socket.closed for socket in self.input_sockets)
++        )
++
++    def health_snapshot(self):
++        return {
++            "closed": self._closed,
++            "local_engine_count": self.local_engine_count,
++            "engine_core_alive": [
++                proc is not None and _safe_proc_is_alive(proc)
++                for proc in self.engine_core_processes
++            ],
++            "input_socket_closed": [socket.closed for socket in self.input_sockets],
++            "request_ready": self.is_request_ready(),
++        }
++
+     def finished_procs(self):
+         return any(
+-            proc is not None and not proc.is_alive()
++            proc is not None and not _safe_proc_is_alive(proc)
+             for proc in self.engine_core_processes
+         )
+ 
+diff --git a/atom/model_engine/model_runner.py b/atom/model_engine/model_runner.py
+index f8ccc76..d7e66d4 100644
+--- a/atom/model_engine/model_runner.py
++++ b/atom/model_engine/model_runner.py
+@@ -1751,7 +1751,20 @@ class ModelRunner:
+                 ]
+             elif len(cuda_graph_sizes) > 1:
+                 self.graph_bs = cuda_graph_sizes
+-        self.graph_bs.sort(reverse=True)
++        requested_graph_bs = sorted(self.graph_bs, reverse=True)
++        self.graph_bs = [
++            bs for bs in requested_graph_bs if 0 < bs <= self.config.max_num_seqs
++        ]
++        if not self.graph_bs:
++            self.graph_bs = [min(self.config.max_num_seqs, 1)]
++        if self.graph_bs != requested_graph_bs:
++            logger.warning(
++                "Clamped cudagraph capture sizes from %s to %s to respect "
++                "max_num_seqs=%s",
++                requested_graph_bs,
++                self.graph_bs,
++                self.config.max_num_seqs,
++            )
+ 
+         assert (
+             self.graph_bs[0] <= self.config.max_num_seqs
+diff --git a/atom/model_ops/attention_mla.py b/atom/model_ops/attention_mla.py
+index 4bed6ae..4e8b197 100644
+--- a/atom/model_ops/attention_mla.py
++++ b/atom/model_ops/attention_mla.py
+@@ -2,6 +2,7 @@
+ # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+ 
+ import logging
++import os
+ from dataclasses import dataclass
+ from functools import partial as functools_partial
+ from typing import Optional
+@@ -19,13 +20,17 @@ from aiter import (
+ )
+ from aiter.dist.parallel_state import get_dp_group
+ from aiter.mla import mla_decode_fwd, mla_prefill_fwd
+-from aiter.ops.triton.gather_kv_b_proj import gather_kv_b_proj
++try:
++    from aiter.ops.triton.gather_kv_b_proj import gather_kv_b_proj
++except ModuleNotFoundError:
++    gather_kv_b_proj = None
+ from atom.config import get_current_atom_config
+ from atom.model_ops.linear import use_triton_gemm
+ from atom.model_ops.utils import get_and_maybe_dequant_weights
+ from atom.plugin import is_plugin_mode
+ from atom.plugin.attention_mla import MLAAttentionImplDecoratorForPluginMode
+ from atom.utils import envs
++from atom.utils import decode_profile
+ from atom.utils.decorators import mark_trace
+ from atom.utils.forward_context import (
+     AttentionMetaData,
+@@ -53,6 +58,146 @@ logger = logging.getLogger("atom")
+ 
+ _MLA_MIN_HEADS = 16  # AITER MLA kernels require at least 16 attention heads
+ 
++
++def _is_fp8_attention_tensor_dtype(dtype: torch.dtype) -> bool:
++    return dtype == dtypes.fp8 or "float8" in str(dtype)
++
++
++def _server_batch_has_no_cached_context(attn_metadata: AttentionMetaData) -> bool:
++    """Detect a true prefill batch that was mislabeled as decode upstream.
++
++    In server mode the scheduler/build path should normally preserve the split,
++    but DP lockstep dummy batches and single-token requests can still reach MLA
++    with decode-shaped metadata even though there is no cached context.
++    """
++    if attn_metadata is None:
++        return False
++    if attn_metadata.has_cached:
++        return False
++    if attn_metadata.max_seqlen_q <= 0:
++        return False
++    # This helper runs inside graph-captured attention paths. Keep it to
++    # host-visible scalar metadata; tensor value reads (`.item()`) break HIP
++    # stream capture even when capture detection is unreliable.
++    return attn_metadata.max_seqlen_k == attn_metadata.max_seqlen_q
++
++
++def _gather_paged_mla_cache_for_decode_fallback(
++    kv_c_and_k_pe_cache: torch.Tensor,
++    attn_metadata: AttentionMetaData,
++    paged_kv_indptr: torch.Tensor,
++    paged_kv_indices: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, int]:
++    """Expand paged MLA cache into a flat token-major tensor for flash-attn fallback."""
++    hidden_dim = kv_c_and_k_pe_cache.shape[-1]
++    block_size = kv_c_and_k_pe_cache.shape[1]
++    flat_cache = kv_c_and_k_pe_cache.view(-1, hidden_dim)
++    num_reqs = paged_kv_indptr.shape[0] - 1
++    context_lens = getattr(attn_metadata, "context_lens", None)
++    kv_last_page_lens = getattr(attn_metadata, "kv_last_page_lens", None)
++    block_offsets = torch.arange(block_size, device=flat_cache.device, dtype=torch.long)
++
++    gathered_cache = []
++    cu_seqlens_k = torch.empty(
++        num_reqs + 1, dtype=torch.int32, device=paged_kv_indptr.device
++    )
++    cu_seqlens_k[0] = 0
++    max_seqlen_k = 0
++
++    for req_id in range(num_reqs):
++        start = int(paged_kv_indptr[req_id].item())
++        end = int(paged_kv_indptr[req_id + 1].item())
++        seq_indices = paged_kv_indices[start:end].to(dtype=torch.long)
++        seq_len = int(context_lens[req_id].item()) if context_lens is not None else 0
++        expected_num_pages = (seq_len + block_size - 1) // block_size if seq_len > 0 else 0
++        token_granular_indices = seq_indices.numel() > expected_num_pages
++
++        if seq_indices.numel() == 0:
++            seq_cache = flat_cache.new_empty((0, hidden_dim))
++        elif token_granular_indices:
++            seq_cache = flat_cache.index_select(0, seq_indices)
++        else:
++            if kv_last_page_lens is not None:
++                last_page_len = int(kv_last_page_lens[req_id].item())
++            else:
++                last_page_len = seq_len - (seq_indices.numel() - 1) * block_size
++            last_page_len = max(0, min(block_size, last_page_len))
++
++            token_slots = []
++            if seq_indices.numel() > 1:
++                full_page_slots = (
++                    seq_indices[:-1].unsqueeze(1) * block_size + block_offsets.unsqueeze(0)
++                )
++                token_slots.append(full_page_slots.reshape(-1))
++            if last_page_len > 0:
++                token_slots.append(seq_indices[-1] * block_size + block_offsets[:last_page_len])
++
++            if token_slots:
++                seq_cache = flat_cache.index_select(0, torch.cat(token_slots))
++            else:
++                seq_cache = flat_cache.new_empty((0, hidden_dim))
++
++        gathered_cache.append(seq_cache)
++        seq_tokens = seq_cache.shape[0]
++        cu_seqlens_k[req_id + 1] = cu_seqlens_k[req_id] + seq_tokens
++        max_seqlen_k = max(max_seqlen_k, seq_tokens)
++
++    if gathered_cache:
++        gathered_cache = torch.cat(gathered_cache, dim=0)
++    else:
++        gathered_cache = flat_cache.new_empty((0, hidden_dim))
++
++    return gathered_cache, cu_seqlens_k, max_seqlen_k
++
++
++def _torch_single_query_mla_decode_attention(
++    q: torch.Tensor,
++    kv_c_and_k_pe_cache: torch.Tensor,
++    cu_seqlens_k: torch.Tensor,
++    kv_lora_rank: int,
++    softmax_scale: float,
++    output_dtype: torch.dtype,
++) -> torch.Tensor:
++    """Fallback MLA decode attention for single-query server-mode batches.
++
++    Server-mode decode uses the data-movement friendly MLA representation:
++    q already contains [ql_nope, q_pe], while the cache stores [kv_c, k_pe].
++    The attention output must stay in the latent KV space so that
++    `_v_up_proj_and_o_proj` can apply the value up-projection afterwards.
++    """
++    batch_size, num_heads, q_head_dim = q.shape
++    cache_head_dim = kv_c_and_k_pe_cache.shape[-1]
++    assert q_head_dim == cache_head_dim, (
++        f"MLA decode fallback requires matching latent dims, got "
++        f"q_head_dim={q_head_dim} cache_head_dim={cache_head_dim}"
++    )
++
++    outputs = []
++    q_fp32 = q.to(dtype=torch.float32)
++    cache_fp32 = kv_c_and_k_pe_cache.to(dtype=torch.float32)
++
++    for batch_idx in range(batch_size):
++        start = int(cu_seqlens_k[batch_idx].item())
++        end = int(cu_seqlens_k[batch_idx + 1].item())
++        if end <= start:
++            outputs.append(
++                torch.zeros(
++                    (num_heads, kv_lora_rank),
++                    dtype=output_dtype,
++                    device=q.device,
++                )
++            )
++            continue
++
++        q_i = q_fp32[batch_idx]
++        cache_i = cache_fp32[start:end]
++        scores = torch.einsum("hd,sd->hs", q_i, cache_i) * softmax_scale
++        probs = torch.softmax(scores, dim=-1)
++        out_i = torch.einsum("hs,sv->hv", probs, cache_i[:, :kv_lora_rank])
++        outputs.append(out_i.to(dtype=output_dtype))
++
++    return torch.stack(outputs, dim=0)
++
+ if use_triton_gemm():
+     try:
+         from aiter.ops.triton.fused_gemm_a8w8_blockscale_split_cat import (
+@@ -241,10 +386,12 @@ class MLAAttention(nn.Module):
+ 
+     @mark_trace(prefix="q_proj_and_k_up_proj", torch_compile=False)
+     def _q_proj_and_k_up_proj(self, x, x_scale=None):
+-        q_nope, q_pe = (
+-            self.q_proj(x, x_scale)
++        q_nope, q_pe = decode_profile.record_cuda(
++            "mla.q_proj",
++            {"tokens": x.shape[0], "heads": self.num_heads},
++            lambda: self.q_proj(x, x_scale)
+             .view(-1, self.num_heads, self.qk_head_dim)
+-            .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
++            .split([self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1),
+         )
+ 
+         # Convert from (B, N, P) to (N, B, P)
+@@ -264,8 +411,12 @@ class MLAAttention(nn.Module):
+         else:
+             # Multiply (N, B, P) x (N, P, L) -> (N, B, L), Convert from (N, B, L) to (B, N, L)
+             # ql_nope = torch.bmm(q_nope, self.W_UK_T).transpose(0, 1)
+-            ql_nope = _aiter_triton_fp8_bmm(
+-                q_nope, self.W_K, self.W_K_scale, group_size=128, transpose_bm=True
++            ql_nope = decode_profile.record_cuda(
++                "mla.k_up_bmm",
++                {"tokens": x.shape[0], "heads": self.num_heads},
++                lambda: _aiter_triton_fp8_bmm(
++                    q_nope, self.W_K, self.W_K_scale, group_size=128, transpose_bm=True
++                ),
+             )
+         return ql_nope, q_pe
+ 
+@@ -455,6 +606,22 @@ class MLAAttention(nn.Module):
+         assert attn_metadata is not None
+         B = q.shape[0]
+ 
++        forward_context = get_forward_context()
++        if os.getenv("ATOM_SMOKE_SKIP_PLUGIN_MLA", "0").lower() == "1":
++            logger.warning(
++                "Skipping model-ops MLA prefill for smoke batch: "
++                "is_dummy_run=%s batch=%d max_q_len=%d kv_cache_dtype=%s",
++                forward_context.context.is_dummy_run,
++                B,
++                attn_metadata.max_seqlen_q,
++                self.kv_cache_dtype,
++            )
++            return torch.zeros(
++                (B, self.o_proj.output_size),
++                dtype=self.dtype,
++                device=q.device,
++            )
++
+         if self.head_repeat_factor > 1:
+             q = q.repeat_interleave(self.head_repeat_factor, dim=1)
+ 
+@@ -531,6 +698,22 @@ class MLAAttention(nn.Module):
+         assert attn_metadata is not None
+         B = q.shape[0]
+ 
++        forward_context = get_forward_context()
++        if os.getenv("ATOM_SMOKE_SKIP_PLUGIN_MLA", "0").lower() == "1":
++            logger.warning(
++                "Skipping model-ops MLA decode for smoke batch: "
++                "is_dummy_run=%s batch=%d max_q_len=%d kv_cache_dtype=%s",
++                forward_context.context.is_dummy_run,
++                B,
++                attn_metadata.max_seqlen_q,
++                self.kv_cache_dtype,
++            )
++            return torch.zeros(
++                (B, self.o_proj.output_size),
++                dtype=self.dtype,
++                device=q.device,
++            )
++
+         if self.head_repeat_factor > 1:
+             q = q.repeat_interleave(self.head_repeat_factor, dim=1)
+ 
+@@ -556,6 +739,66 @@ class MLAAttention(nn.Module):
+                 NUM_TOPK_TOKENS=self.topk_indices_buffer.shape[1],
+             )
+ 
++        if (
++            os.getenv("ATOM_MLA_DECODE_FLASH_FALLBACK", "1").strip().lower()
++            not in ("0", "false", "no", "off")
++            and attn_metadata.max_seqlen_q == 1
++            and _is_fp8_attention_tensor_dtype(q.dtype)
++            and _is_fp8_attention_tensor_dtype(kv_c_and_k_pe_cache.dtype)
++            and q.shape[1] * self.head_repeat_factor in (32, 64)
++        ):
++            logger.info(
++                "Using flash-attn fallback for model-ops MLA decode: "
++                "batch=%d max_q_len=%d q_dtype=%s kv_dtype=%s effective_heads=%d",
++                B,
++                attn_metadata.max_seqlen_q,
++                q.dtype,
++                kv_c_and_k_pe_cache.dtype,
++                q.shape[1] * self.head_repeat_factor,
++            )
++            if self.head_repeat_factor > 1:
++                q = q.repeat_interleave(self.head_repeat_factor, dim=1)
++
++            gathered_cache, cu_seqlens_k, max_seqlen_k = (
++                _gather_paged_mla_cache_for_decode_fallback(
++                    kv_c_and_k_pe_cache,
++                    attn_metadata,
++                    paged_kv_indptr,
++                    paged_kv_indices,
++                )
++            )
++            if q.dtype != gathered_cache.dtype:
++                logger.info(
++                    "Casting model-ops MLA decode fallback query dtype: %s -> %s",
++                    q.dtype,
++                    gathered_cache.dtype,
++                )
++                q = q.to(dtype=gathered_cache.dtype)
++
++            logger.warning(
++                "Using torch latent fallback for model-ops MLA decode: "
++                "batch=%d max_q_len=%d q_head_dim=%d cache_head_dim=%d kv_lora_rank=%d max_k_len=%d",
++                B,
++                attn_metadata.max_seqlen_q,
++                q.shape[-1],
++                gathered_cache.shape[-1],
++                self.kv_lora_rank,
++                max_seqlen_k,
++            )
++            attn_out = _torch_single_query_mla_decode_attention(
++                q=q,
++                kv_c_and_k_pe_cache=gathered_cache,
++                cu_seqlens_k=cu_seqlens_k,
++                kv_lora_rank=self.kv_lora_rank,
++                softmax_scale=self.scale,
++                output_dtype=self.dtype,
++            )
++
++            if self.head_repeat_factor > 1:
++                attn_out = attn_out[:, :: self.head_repeat_factor, :].contiguous()
++
++            return self._v_up_proj_and_o_proj(attn_out)
++
+         # q_scale = kv_scale = None
+         # if self.kv_cache_dtype.startswith("fp8"):
+         #     q = q.to(dtypes.fp8)
+@@ -580,31 +823,44 @@ class MLAAttention(nn.Module):
+             reduce_final_map = attn_metadata.reduce_final_map
+             reduce_partial_map = attn_metadata.reduce_partial_map
+ 
+-        mla_decode_fwd(
+-            q,
+-            kv_buffer.view(-1, 1, 1, q.shape[-1]),
+-            o,
+-            attn_metadata.cu_seqlens_q,
+-            paged_kv_indptr,
+-            paged_kv_indices,
+-            attn_metadata.kv_last_page_lens,
+-            attn_metadata.max_seqlen_q,
+-            num_kv_splits=16,
+-            sm_scale=self.scale,
+-            work_meta_data=work_meta_data,
+-            work_indptr=work_indptr,
+-            work_info_set=work_info_set,
+-            reduce_indptr=reduce_indptr,
+-            reduce_final_map=reduce_final_map,
+-            reduce_partial_map=reduce_partial_map,
+-            q_scale=self._q_scale,
+-            kv_scale=self._k_scale,
++        decode_profile.record_cuda(
++            "mla.decode_kernel",
++            {
++                "batch": B,
++                "max_q": attn_metadata.max_seqlen_q,
++                "heads": q.shape[1],
++                "persistent": int(use_persistent_mode),
++            },
++            lambda: mla_decode_fwd(
++                q,
++                kv_buffer.view(-1, 1, 1, q.shape[-1]),
++                o,
++                attn_metadata.cu_seqlens_q,
++                paged_kv_indptr,
++                paged_kv_indices,
++                attn_metadata.kv_last_page_lens,
++                attn_metadata.max_seqlen_q,
++                num_kv_splits=16,
++                sm_scale=self.scale,
++                work_meta_data=work_meta_data,
++                work_indptr=work_indptr,
++                work_info_set=work_info_set,
++                reduce_indptr=reduce_indptr,
++                reduce_final_map=reduce_final_map,
++                reduce_partial_map=reduce_partial_map,
++                q_scale=self._q_scale,
++                kv_scale=self._k_scale,
++            ),
+         )
+ 
+         if self.head_repeat_factor > 1:
+             o = o[:, :: self.head_repeat_factor, :].contiguous()
+ 
+-        return self._v_up_proj_and_o_proj(o)
++        return decode_profile.record_cuda(
++            "mla.v_up_o_proj",
++            {"batch": B, "heads": self.num_heads},
++            lambda: self._v_up_proj_and_o_proj(o),
++        )
+ 
+     def forward_impl_server_mode(
+         self,
+@@ -622,6 +878,18 @@ class MLAAttention(nn.Module):
+             self.topk_indices_buffer is not None
+             and attn_metadata.max_seqlen_k > self.topk_indices_buffer.shape[1]
+         )
++        treat_as_prefill = context.is_prefill or _server_batch_has_no_cached_context(
++            attn_metadata
++        )
++        if treat_as_prefill and not context.is_prefill:
++            logger.info(
++                "Corrected server-mode MLA split to prefill: "
++                "is_dummy_run=%s max_q_len=%d max_k_len=%d has_cached=%s",
++                context.is_dummy_run,
++                attn_metadata.max_seqlen_q,
++                attn_metadata.max_seqlen_k,
++                attn_metadata.has_cached,
++            )
+         if forward_context.context.is_dummy_run:
+             output_shape = list(q.shape)
+             atom_config = get_current_atom_config()
+@@ -632,7 +900,7 @@ class MLAAttention(nn.Module):
+         kv_cache_data = forward_context.kv_cache_data
+         kv_cache = kv_cache_data[f"layer_{self.layer_num}"].k_cache
+ 
+-        if context.is_prefill and not use_prefill_mla:
++        if treat_as_prefill and not use_prefill_mla:
+             use_prefix_cache = (
+                 attn_metadata.has_cached
+                 and not is_rocm_aiter_fp4bmm_enabled()
+@@ -677,6 +945,11 @@ class MLAAttention(nn.Module):
+                     dtype=self.dtype,
+                 )
+ 
++                if gather_kv_b_proj is None:
++                    raise RuntimeError(
++                        "AITER gather_kv_b_proj is required when prefix cache is enabled"
++                    )
++
+                 gather_kv_b_proj(
+                     kv_cache,
+                     self._k_scale,
+@@ -720,27 +993,37 @@ class MLAAttention(nn.Module):
+                 device=q_nope.device,
+             )
+             if kv_cache.numel() > 0:
+-                fused_qk_rope_concat_and_cache_mla(
+-                    q_nope,
+-                    q_rope,
+-                    k_nope,
+-                    k_rope,
+-                    kv_cache.view(
+-                        kv_cache.shape[0], -1, self.kv_lora_rank + self.qk_rope_head_dim
++                decode_profile.record_cuda(
++                    "mla.rope_cache",
++                    {
++                        "tokens": q_nope.shape[1],
++                        "heads": self.num_heads,
++                        "prefill": int(treat_as_prefill),
++                    },
++                    lambda: fused_qk_rope_concat_and_cache_mla(
++                        q_nope,
++                        q_rope,
++                        k_nope,
++                        k_rope,
++                        kv_cache.view(
++                            kv_cache.shape[0],
++                            -1,
++                            self.kv_lora_rank + self.qk_rope_head_dim,
++                        ),
++                        q_out,
++                        attn_metadata.slot_mapping,
++                        self._k_scale,
++                        self._q_scale,
++                        positions,
++                        self.rotary_emb.cos_cache,
++                        self.rotary_emb.sin_cache,
++                        is_neox=self.rotary_emb.is_neox_style,
++                        is_nope_first=True,
+                     ),
+-                    q_out,
+-                    attn_metadata.slot_mapping,
+-                    self._k_scale,
+-                    self._q_scale,
+-                    positions,
+-                    self.rotary_emb.cos_cache,
+-                    self.rotary_emb.sin_cache,
+-                    is_neox=self.rotary_emb.is_neox_style,
+-                    is_nope_first=True,
+                 )
+                 # q_out = self.fused_kv_bmm(q, q_scale, k_nope, k_rope, positions, kv_cache, attn_metadata)
+ 
+-            if context.is_prefill:
++            if treat_as_prefill:
+                 output = self._forward_prefill_mla(q_out, kv_cache, attn_metadata)
+             else:
+                 output = self._forward_decode(q_out, kv_cache, attn_metadata)
+diff --git a/atom/model_ops/attentions/aiter_mla.py b/atom/model_ops/attentions/aiter_mla.py
+index 86c6445..f86f24c 100644
+--- a/atom/model_ops/attentions/aiter_mla.py
++++ b/atom/model_ops/attentions/aiter_mla.py
+@@ -2,6 +2,7 @@
+ # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+ 
+ import logging
++import time
+ from typing import Type
+ 
+ import numpy as np
+@@ -10,12 +11,15 @@ from aiter import (
+     dtypes,
+     get_mla_metadata_info_v1,
+     get_mla_metadata_v1,
+-    decode_update_mla_metadata_v1,
+ )
++try:
++    from aiter import decode_update_mla_metadata_v1
++except ImportError:
++    decode_update_mla_metadata_v1 = None
+ from aiter.dist.parallel_state import get_tp_group
+ from atom.model_engine.scheduler import ScheduledBatch
+ from atom.model_ops.attention_mla import MLAAttention, _MLA_MIN_HEADS
+-from atom.utils import CpuGpuBuffer
++from atom.utils import CpuGpuBuffer, decode_profile
+ from atom.utils.block_convert import (
+     block_table_convert_triton,
+     kv_indices_generate_triton,
+@@ -169,7 +173,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+         reduce_indptr = var["reduce_indptr"]
+         reduce_final_map = var["reduce_final_map"]
+         reduce_partial_map = var["reduce_partial_map"]
+-        if only_update:
++        if only_update and decode_update_mla_metadata_v1 is not None:
+             decode_update_mla_metadata_v1(
+                 var["cu_seqlens_q"].gpu[: bs + 1],
+                 (
+@@ -354,6 +358,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+         return attn_metadata, positions
+ 
+     def prepare_decode(self, batch: ScheduledBatch, bs: int):
++        profile_t0 = time.perf_counter() if decode_profile.enabled() else None
+         scheduled_bs = batch.total_seqs_num_decode
+         dropout_p = 0.0
+         max_seqlen_q = 1
+@@ -457,7 +462,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+                 max_seqlen_k,
+             )
+ 
+-        ctx_mla_ps = self.set_mla_persistent_worker_buffers(bs, max_seqlen_q)
++        profile_meta = {
++            "bs": bs,
++            "scheduled_bs": scheduled_bs,
++            "max_q": max_seqlen_q,
++            "max_k": max_seqlen_k,
++        }
++        ctx_mla_ps = decode_profile.record_cuda(
++            "mla.metadata",
++            profile_meta,
++            lambda: self.set_mla_persistent_worker_buffers(bs, max_seqlen_q),
++        )
+         ctx.update(ctx_mla_ps)
+         positions = var["positions"].copy_to_gpu(sum_scheduled_tokens)
+         current_stream.wait_stream(prep_stream)
+@@ -484,6 +499,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
+         #     #     if "work_" in el or "reduce_" in el or "kv_" in el:
+         #     #         continue
+         #     #     logger.info(f"{el}: {var}")
++        if profile_t0 is not None:
++            decode_profile.record_cpu_elapsed(
++                "mla.prepare_decode.cpu",
++                profile_meta,
++                (time.perf_counter() - profile_t0) * 1000.0,
++            )
+         return attn_metadata, positions
+ 
+     def build_for_cudagraph_capture(self, bs: int) -> AttentionMetaData:
+diff --git a/atom/model_ops/layernorm.py b/atom/model_ops/layernorm.py
+index 6e5a4c0..36e57f6 100644
+--- a/atom/model_ops/layernorm.py
++++ b/atom/model_ops/layernorm.py
+@@ -10,6 +10,7 @@ from torch.overrides import (
+ )
+ from atom.config import QuantizationConfig
+ from atom.quant_spec import LayerQuantConfig
++from atom.utils import decode_profile
+ from atom.utils.decorators import mark_trace
+ from torch import nn
+ from aiter import (
+@@ -227,12 +228,29 @@ class RMSNorm(nn.Module):
+                 residual is not None
+             ), "fused_allreduce_rmsnorm requires residual input!"
+             # tensor_model_parallel_fused_allreduce_rmsnorm does not support non-contiguous input
+-            x, residual = tensor_model_parallel_fused_allreduce_rmsnorm(
+-                x.contiguous(),
+-                residual,
+-                self.weight,
+-                self.eps,
+-            )
++            x_contiguous = x.contiguous()
++            if decode_profile.enabled():
++                x, residual = decode_profile.record_cuda(
++                    "fused_allreduce_rmsnorm",
++                    {
++                        "M": x_contiguous.shape[0] if x_contiguous.ndim >= 2 else 1,
++                        "N": x_contiguous.shape[-1],
++                        "dtype": str(x_contiguous.dtype),
++                    },
++                    lambda: tensor_model_parallel_fused_allreduce_rmsnorm(
++                        x_contiguous,
++                        residual,
++                        self.weight,
++                        self.eps,
++                    ),
++                )
++            else:
++                x, residual = tensor_model_parallel_fused_allreduce_rmsnorm(
++                    x_contiguous,
++                    residual,
++                    self.weight,
++                    self.eps,
++                )
+             return x, residual
+         else:
+             if x_scale is not None and self.use_fused_quant:
+diff --git a/atom/model_ops/moe.py b/atom/model_ops/moe.py
+index ccbae12..6883dd9 100644
+--- a/atom/model_ops/moe.py
++++ b/atom/model_ops/moe.py
+@@ -48,6 +48,7 @@ from atom.model_ops.utils import (
+     shuffle_weights,
+ )
+ from atom.utils import envs
++from atom.utils import decode_profile
+ from atom.utils.custom_register import direct_register_custom_op
+ from atom.utils.forward_context import get_forward_context
+ from atom.utils.decorators import mark_trace
+@@ -325,7 +326,7 @@ class FusedMoEMethodBase(QuantizeMethodBase):
+                 token_hidden_size=moe.hidden_dim,
+                 scale_dim=scale_dim,
+                 scale_type_size=torch.float32.itemsize,
+-                max_num_tokens_per_dp_rank=16384,
++                max_num_tokens_per_dp_rank=envs.ATOM_MORI_MAX_NUM_TOKENS_PER_DP_RANK,
+                 # input_dtype=moe.in_dtype,
+                 input_dtype=moe.in_dtype,
+                 num_local_experts=moe.num_experts // all2all_manager.world_size,
+@@ -470,21 +471,31 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase):
+         apply_router_weight_on_input: bool = False,
+         activation: ActivationType = ActivationType.Silu,
+     ) -> torch.Tensor:
+-        topk_weights, topk_ids = FusedMoE.select_experts(
+-            hidden_states=x,
+-            router_logits=router_logits,
+-            use_grouped_topk=use_grouped_topk,
+-            top_k=top_k,
+-            renormalize=renormalize,
+-            topk_group=topk_group,
+-            num_expert_group=num_expert_group,
+-            custom_routing_function=custom_routing_function,
+-            scoring_func=scoring_func,
+-            e_score_correction_bias=e_score_correction_bias,
+-            num_routing_experts=global_num_experts,
+-            num_fused_shared_experts=layer.num_fused_shared_experts,
+-            fused_shared_experts_scoring_func=fused_shared_experts_scoring_func,
+-            routed_scaling_factor=layer.routed_scaling_factor,
++        moe_meta = {
++            "tokens": x.shape[0],
++            "hidden": x.shape[-1],
++            "top_k": top_k,
++            "experts": global_num_experts,
++        }
++        topk_weights, topk_ids = decode_profile.record_cuda(
++            "moe.unquantized.route",
++            moe_meta,
++            lambda: FusedMoE.select_experts(
++                hidden_states=x,
++                router_logits=router_logits,
++                use_grouped_topk=use_grouped_topk,
++                top_k=top_k,
++                renormalize=renormalize,
++                topk_group=topk_group,
++                num_expert_group=num_expert_group,
++                custom_routing_function=custom_routing_function,
++                scoring_func=scoring_func,
++                e_score_correction_bias=e_score_correction_bias,
++                num_routing_experts=global_num_experts,
++                num_fused_shared_experts=layer.num_fused_shared_experts,
++                fused_shared_experts_scoring_func=fused_shared_experts_scoring_func,
++                routed_scaling_factor=layer.routed_scaling_factor,
++            ),
+         )
+         if self.fused_experts:
+             return self.fused_experts(
+@@ -990,64 +1001,82 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
+                 global_num_experts=global_num_experts,
+             )
+ 
+-        topk_weights, topk_ids = FusedMoE.select_experts(
+-            hidden_states=x,
+-            router_logits=router_logits,
+-            use_grouped_topk=use_grouped_topk,
+-            top_k=top_k,
+-            renormalize=renormalize,
+-            topk_group=topk_group,
+-            num_expert_group=num_expert_group,
+-            custom_routing_function=custom_routing_function,
+-            scoring_func=scoring_func,
+-            e_score_correction_bias=e_score_correction_bias,
+-            num_routing_experts=global_num_experts,
+-            num_fused_shared_experts=layer.num_fused_shared_experts,
+-            fused_shared_experts_scoring_func=fused_shared_experts_scoring_func,
+-            routed_scaling_factor=layer.routed_scaling_factor,
++        moe_meta = {
++            "tokens": x.shape[0],
++            "hidden": x.shape[-1],
++            "top_k": top_k,
++            "experts": global_num_experts,
++        }
++        topk_weights, topk_ids = decode_profile.record_cuda(
++            "moe.mxfp4.route",
++            moe_meta,
++            lambda: FusedMoE.select_experts(
++                hidden_states=x,
++                router_logits=router_logits,
++                use_grouped_topk=use_grouped_topk,
++                top_k=top_k,
++                renormalize=renormalize,
++                topk_group=topk_group,
++                num_expert_group=num_expert_group,
++                custom_routing_function=custom_routing_function,
++                scoring_func=scoring_func,
++                e_score_correction_bias=e_score_correction_bias,
++                num_routing_experts=global_num_experts,
++                num_fused_shared_experts=layer.num_fused_shared_experts,
++                fused_shared_experts_scoring_func=fused_shared_experts_scoring_func,
++                routed_scaling_factor=layer.routed_scaling_factor,
++            ),
+         )
+         a1_scale = getattr(layer, "w13_input_scale", None)
+         a2_scale = getattr(layer, "w2_input_scale", None)
+         if self.fused_experts is None:
+-            return fused_moe(
+-                x,
+-                layer.w13_weight,
+-                layer.w2_weight,
+-                topk_weights,
+-                topk_ids,
+-                expert_mask=expert_map,
++            return decode_profile.record_cuda(
++                "moe.mxfp4.fused",
++                moe_meta,
++                lambda: fused_moe(
++                    x,
++                    layer.w13_weight,
++                    layer.w2_weight,
++                    topk_weights,
++                    topk_ids,
++                    expert_mask=expert_map,
++                    activation=activation,
++                    quant_type=self.quant_type,
++                    w1_scale=layer.w13_weight_scale,
++                    w2_scale=layer.w2_weight_scale,
++                    a1_scale=a1_scale,
++                    a2_scale=a2_scale,
++                    doweight_stage1=apply_router_weight_on_input,
++                    hidden_pad=self.hidden_pad,
++                    intermediate_pad=self.intermediate_pad,
++                    bias1=layer.w13_bias,
++                    bias2=layer.w2_bias,
++                ),
++            )
++        return decode_profile.record_cuda(
++            "moe.mxfp4.modular",
++            moe_meta,
++            lambda: self.fused_experts(
++                hidden_states=x,
++                w1=layer.w13_weight,
++                w2=layer.w2_weight,
++                topk_weights=topk_weights,
++                topk_ids=topk_ids,
++                inplace=False,
+                 activation=activation,
+                 quant_type=self.quant_type,
++                apply_router_weight_on_input=apply_router_weight_on_input,
++                global_num_experts=global_num_experts,
++                expert_map=expert_map,
+                 w1_scale=layer.w13_weight_scale,
+                 w2_scale=layer.w2_weight_scale,
+                 a1_scale=a1_scale,
+                 a2_scale=a2_scale,
+-                doweight_stage1=apply_router_weight_on_input,
+-                hidden_pad=self.hidden_pad,
+-                intermediate_pad=self.intermediate_pad,
+                 bias1=layer.w13_bias,
+                 bias2=layer.w2_bias,
+-            )
+-        return self.fused_experts(
+-            hidden_states=x,
+-            w1=layer.w13_weight,
+-            w2=layer.w2_weight,
+-            topk_weights=topk_weights,
+-            topk_ids=topk_ids,
+-            inplace=False,
+-            activation=activation,
+-            quant_type=self.quant_type,
+-            apply_router_weight_on_input=apply_router_weight_on_input,
+-            global_num_experts=global_num_experts,
+-            expert_map=expert_map,
+-            w1_scale=layer.w13_weight_scale,
+-            w2_scale=layer.w2_weight_scale,
+-            a1_scale=a1_scale,
+-            a2_scale=a2_scale,
+-            bias1=layer.w13_bias,
+-            bias2=layer.w2_bias,
+-            hidden_pad=self.hidden_pad,
+-            intermediate_pad=self.intermediate_pad,
++                hidden_pad=self.hidden_pad,
++                intermediate_pad=self.intermediate_pad,
++            ),
+         )
+ 
+ 
+diff --git a/atom/models/deepseek_v2.py b/atom/models/deepseek_v2.py
+index ea6c15c..2c1210c 100644
+--- a/atom/models/deepseek_v2.py
++++ b/atom/models/deepseek_v2.py
+@@ -24,6 +24,7 @@
+ """Inference-only DeepseekV2/DeepseekV3 model."""
+ 
+ import logging
++import os
+ from typing import Optional, Tuple, Union
+ 
+ import torch
+@@ -31,13 +32,16 @@ from aiter import (
+     QuantType,
+     cp_gather_indexer_k_quant_cache,
+     dtypes,
+-    fused_qk_rmsnorm,
+     gemm_a8w8_blockscale_bpreshuffle,
+     get_hip_quant,
+     indexer_k_quant_and_cache,
+     top_k_per_row_decode,
+     top_k_per_row_prefill,
+ )
++try:
++    from aiter import fused_qk_rmsnorm
++except ImportError:
++    fused_qk_rmsnorm = None
+ from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+ from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
+ from aiter.jit.utils.torch_guard import torch_compile_guard
+@@ -84,6 +88,25 @@ from transformers import PretrainedConfig
+ 
+ 
+ logger = logging.getLogger("atom")
++
++
++def _parse_layer_skip_set(raw: str) -> set[int]:
++    layers: set[int] = set()
++    for item in raw.replace(";", ",").split(","):
++        item = item.strip()
++        if not item:
++            continue
++        if "-" in item:
++            start_s, end_s = item.split("-", 1)
++            start = int(start_s)
++            end = int(end_s)
++            if end < start:
++                raise ValueError(f"invalid ATOM_KIMI_SKIP_LAYERS range: {item}")
++            layers.update(range(start, end + 1))
++        else:
++            layers.add(int(item))
++    return layers
++
+ if use_triton_gemm():
+     try:
+         from aiter.ops.triton.gemm_a8w8_blockscale import (
+@@ -714,6 +737,21 @@ def _fused_qk_rmsnorm(
+     kv_a_layernorm_weight: torch.Tensor,
+     kv_a_layernorm_variance_epsilon: float,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
++    if fused_qk_rmsnorm is None:
++        q_c = torch.nn.functional.rms_norm(
++            q_c,
++            (q_c.shape[-1],),
++            q_a_layernorm_weight,
++            q_a_layernorm_variance_epsilon,
++        )
++        kv_c = torch.nn.functional.rms_norm(
++            kv_c,
++            (kv_c.shape[-1],),
++            kv_a_layernorm_weight,
++            kv_a_layernorm_variance_epsilon,
++        )
++        return q_c, kv_c
++
+     return fused_qk_rmsnorm(
+         q_c,
+         q_a_layernorm_weight,
+@@ -1834,6 +1872,20 @@ class DeepseekV2Model(nn.Module):
+         if getattr(config, "n_shared_experts", None) is not None:
+             self.alt_stream = torch.cuda.Stream()
+ 
++        self._kimi_skip_layers = _parse_layer_skip_set(
++            os.getenv("ATOM_KIMI_SKIP_LAYERS", "")
++        )
++        self._kimi_skip_max_tokens = int(os.getenv("ATOM_KIMI_SKIP_MAX_TOKENS", "8"))
++        self._kimi_skip_static = os.getenv("ATOM_KIMI_SKIP_STATIC", "0") == "1"
++        if self._kimi_skip_layers:
++            logger.warning(
++                "[kimi-layer-skip] active layers=%s max_tokens=%s static=%s; "
++                "non-submit adaptive-depth probe only",
++                sorted(self._kimi_skip_layers),
++                self._kimi_skip_max_tokens,
++                self._kimi_skip_static,
++            )
++
+         _alt_stream = self.alt_stream
+         self.start_layer, self.end_layer, self.layers = make_layers(
+             config.num_hidden_layers,
+@@ -1884,7 +1936,16 @@ class DeepseekV2Model(nn.Module):
+             hidden_states = intermediate_tensors["hidden_states"]
+             residual = intermediate_tensors["residual"]
+ 
++        skip_enabled = (
++            bool(self._kimi_skip_layers)
++            and (
++                self._kimi_skip_static
++                or hidden_states.shape[0] <= self._kimi_skip_max_tokens
++            )
++        )
+         for layer in self.layers[self.start_layer : self.end_layer]:
++            if skip_enabled and layer.layer_idx in self._kimi_skip_layers:
++                continue
+             hidden_states, residual = layer(positions, hidden_states, residual)
+ 
+         if not get_pp_group().is_last_rank:
+diff --git a/atom/plugin/attention.py b/atom/plugin/attention.py
+index 4506fe2..4b24959 100644
+--- a/atom/plugin/attention.py
++++ b/atom/plugin/attention.py
+@@ -23,6 +23,100 @@ _CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+ disable_vllm_plugin_attention = envs.ATOM_DISABLE_VLLM_PLUGIN_ATTENTION
+ 
+ 
++def _respect_true_prefill_boundary(
++    common_attn_metadata,
++    num_decodes: int,
++    num_prefills: int,
++    num_decode_tokens: int,
++    num_prefill_tokens: int,
++) -> tuple[int, int, int, int]:
++    """Recover the real decode/prefill split when vLLM's uniform fast path
++    misclassifies a true prefill batch as all-decode.
++
++    This can happen for single-token prefills because the helper in vLLM
++    returns early for uniform query lengths before consulting `is_prefilling`.
++    """
++    prefill_mask_cpu = None
++    is_prefilling = common_attn_metadata.is_prefilling
++    if is_prefilling is not None:
++        prefill_mask_cpu = is_prefilling[: common_attn_metadata.num_reqs].to("cpu")
++        if (
++            not torch.any(prefill_mask_cpu)
++            and common_attn_metadata.num_actual_tokens == common_attn_metadata.num_reqs
++            and common_attn_metadata.max_query_len == 1
++        ):
++            # Synthetic decode CUDA-graph metadata also has seq_len == query_len.
++            # Trust vLLM's explicit no-prefill mask only for pure q_len=1 decode.
++            return num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens
++
++    if prefill_mask_cpu is None:
++        # Fallback for request-time sync batches where vLLM may not populate
++        # `is_prefilling` correctly. A true prefill has no cached context, so
++        # its total sequence length equals its query length.
++        query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
++        query_lens_cpu = (
++            query_start_loc_cpu[1 : common_attn_metadata.num_reqs + 1]
++            - query_start_loc_cpu[: common_attn_metadata.num_reqs]
++        )
++        seq_lens_cpu = common_attn_metadata.seq_lens[: common_attn_metadata.num_reqs].to(
++            "cpu"
++        )
++        prefill_mask_cpu = seq_lens_cpu == query_lens_cpu
++
++    if not torch.any(prefill_mask_cpu):
++        return num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens
++
++    first_prefill = int(prefill_mask_cpu.int().argmax(dim=-1).item())
++    # The batch should already be reordered decode -> prefill; if not, keep the
++    # original split instead of guessing.
++    if torch.any(~prefill_mask_cpu[first_prefill:]).item():
++        return num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens
++
++    corrected = (
++        first_prefill,
++        common_attn_metadata.num_reqs - first_prefill,
++        int(common_attn_metadata.query_start_loc_cpu[first_prefill].item()),
++        int(
++            common_attn_metadata.num_actual_tokens
++            - common_attn_metadata.query_start_loc_cpu[first_prefill].item()
++        ),
++    )
++    if corrected != (
++        num_decodes,
++        num_prefills,
++        num_decode_tokens,
++        num_prefill_tokens,
++    ):
++        logger.info(
++            "Corrected plugin MLA split using is_prefilling boundary: "
++            "decodes=%d->%d prefills=%d->%d",
++            num_decodes,
++            corrected[0],
++            num_prefills,
++            corrected[1],
++        )
++    return corrected
++
++
++def _has_explicit_no_prefill_q1_mask(common_attn_metadata) -> bool:
++    """Detect graph-like q_len=1 decode metadata with an explicit no-prefill mask.
++
++    vLLM's MLA graph-capture builder in this stack may call build() without
++    `fast_build=True`. The explicit all-False `is_prefilling` mask is the next
++    safest signal that a q_len=1, seq_len=1 batch is synthetic decode metadata
++    and should not be reinterpreted as true prefill later in the plugin path.
++    """
++    is_prefilling = common_attn_metadata.is_prefilling
++    if is_prefilling is None:
++        return False
++    prefill_mask_cpu = is_prefilling[: common_attn_metadata.num_reqs].to("cpu")
++    return bool(
++        not torch.any(prefill_mask_cpu)
++        and common_attn_metadata.num_actual_tokens == common_attn_metadata.num_reqs
++        and common_attn_metadata.max_query_len == 1
++    )
++
++
+ @dataclass
+ class AiterFlashAttentionPhaseMetadata:
+     max_query_len: int
+@@ -178,6 +272,12 @@ class vllmAiterAttentionBackendMethods:
+         return False
+ 
+ 
++def _normalize_plugin_cache_dtype_key(cache_dtype: str) -> str:
++    if cache_dtype == "bfloat16":
++        return "bf16"
++    return cache_dtype
++
++
+ def create_attn_metadata_builder_init_method(base_class):
+     """
+     Create the init method for metadata builder
+@@ -707,6 +807,8 @@ class AiterMLACommonMetadataForPluginMode(Generic[D]):
+ 
+     decode: D | None = None
+     prefill: AiterMLACommonPrefillMetadataForPluginMode | None = None
++    is_fast_build: bool = False
++    has_explicit_no_prefill_q1_mask: bool = False
+ 
+     def __post_init__(self):
+         pass
+@@ -723,10 +825,31 @@ class vllmMLAAttentionMetadataBuilderMethods:
+             "Its methods are meant to be added to other classes via decorators."
+         )
+ 
++    @staticmethod
++    def _empty_mla_persistent_worker_buffers():
++        return {
++            "work_meta_data": None,
++            "work_info_set": None,
++            "work_indptr": None,
++            "reduce_indptr": None,
++            "reduce_final_map": None,
++            "reduce_partial_map": None,
++        }
++
++    def _should_use_mla_persistent_worker_buffers(self) -> bool:
++        atom_config = get_current_atom_config()
++        return not (
++            atom_config.enable_dp_attention
++            or atom_config.parallel_config.data_parallel_size > 1
++        )
++
+     # TODO: support mtp and sparse
+     def _set_mla_persistent_worker_buffers(
+         self, bs: int, cu_seqlens_q: torch.Tensor, max_q_len: int = 1
+     ):
++        if not self._should_use_mla_persistent_worker_buffers():
++            return self._empty_mla_persistent_worker_buffers()
++
+         split_params = {
+             "kv_granularity": max(self.block_size, 16),
+             "max_seqlen_qo": max_q_len,
+@@ -853,7 +976,7 @@ class vllmMLAAttentionMetadataBuilderMethods:
+         self,
+         common_attn_metadata=None,
+     ):
+-        return self.build(0, common_attn_metadata)
++        return self.build(0, common_attn_metadata, fast_build=True)
+ 
+     def build(
+         self,
+@@ -886,14 +1009,33 @@ class vllmMLAAttentionMetadataBuilderMethods:
+         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+         seq_lens = common_attn_metadata.seq_lens
+         dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
++        has_explicit_no_prefill_q1_mask = (
++            False
++            if fast_build
++            else _has_explicit_no_prefill_q1_mask(common_attn_metadata)
++        )
+ 
+         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+             split_decodes_and_prefills(
+                 common_attn_metadata,
+                 decode_threshold=self.reorder_batch_threshold,
+                 require_uniform=(self.query_len_support != QueryLenSupport.VARLEN),
++                # This plugin path must preserve true prefills, even when their
++                # query length is 1, otherwise request-time MLA can be routed
++                # through an unsupported decode-only kernel.
++                treat_short_extends_as_decodes=False,
+             )
+         )
++        if not fast_build:
++            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
++                _respect_true_prefill_boundary(
++                    common_attn_metadata,
++                    num_decodes,
++                    num_prefills,
++                    num_decode_tokens,
++                    num_prefill_tokens,
++                )
++            )
+ 
+         assert num_decodes + num_prefills == num_reqs
+         assert num_decode_tokens + num_prefill_tokens == num_tokens
+@@ -1127,10 +1269,15 @@ class vllmMLAAttentionMetadataBuilderMethods:
+             num_prefills=num_prefills,
+             prefill=prefill_metadata,
+             decode=decode_metadata,
++            is_fast_build=fast_build,
++            has_explicit_no_prefill_q1_mask=has_explicit_no_prefill_q1_mask,
+         )
+ 
+         # TODO: support mtp
+-        ctx_mla_ps = self.mla_persistent_metadata
++        if self._should_use_mla_persistent_worker_buffers():
++            ctx_mla_ps = self.mla_persistent_metadata
++        else:
++            ctx_mla_ps = self._empty_mla_persistent_worker_buffers()
+ 
+         attn_metadata = AttentionMetaData(
+             max_seqlen_q=common_attn_metadata.max_query_len,
+@@ -1219,7 +1366,7 @@ def create_mla_attn_metadata_builder_init_method(base_class):
+             1,
+             self.padded_num_attention_heads,
+             torch.bfloat16,
+-            dtypes.d_dtypes[config.cache_config.cache_dtype],
++            dtypes.d_dtypes[_normalize_plugin_cache_dtype_key(config.cache_config.cache_dtype)],
+             is_sparse=False,  # TODO: support sparse
+             fast_mode=True,
+         )
+diff --git a/atom/plugin/attention_mla.py b/atom/plugin/attention_mla.py
+index f64716f..eb1b717 100644
+--- a/atom/plugin/attention_mla.py
++++ b/atom/plugin/attention_mla.py
+@@ -10,6 +10,10 @@ import os
+ import torch
+ import aiter
+ from aiter import dtypes, QuantType
++try:
++    from aiter.ops.triton.gather_kv_b_proj import gather_kv_b_proj
++except ModuleNotFoundError:
++    gather_kv_b_proj = None
+ from aiter.ops.triton.batched_gemm_a16wfp4 import batched_gemm_a16wfp4
+ 
+ from aiter.ops.triton.batched_gemm_a8w8_a_per_token_group_prequant_w_per_batched_tensor_quant import (  # noqa: E501 # isort: skip
+@@ -22,6 +26,7 @@ from atom.config import get_current_atom_config
+ from atom.model_ops.linear import use_triton_gemm
+ from atom.plugin.prepare import is_vllm
+ from atom.utils import envs
++from atom.utils.forward_context import get_forward_context as get_atom_forward_context
+ 
+ 
+ import logging
+@@ -29,6 +34,10 @@ import logging
+ logger = logging.getLogger("atom")
+ 
+ 
++def _is_fp8_attention_tensor_dtype(dtype: torch.dtype) -> bool:
++    return dtype == dtypes.fp8 or "float8" in str(dtype)
++
++
+ if use_triton_gemm():
+     try:
+         from aiter.ops.triton.fused_gemm_a8w8_blockscale_split_cat import (
+@@ -118,6 +127,34 @@ def reorg_kvcache(
+     return reorganized_kv_c_normed, reorganized_k_pe
+ 
+ 
++def _decode_slice_has_no_cached_context(attn_metadata) -> bool:
++    plugin_metadata = attn_metadata.plugin_metadata
++    decode_metadata = plugin_metadata.decode
++    if decode_metadata is None or plugin_metadata.num_decodes <= 0:
++        return False
++    if getattr(plugin_metadata, "is_fast_build", False) or getattr(
++        plugin_metadata, "has_explicit_no_prefill_q1_mask", False
++    ):
++        # CUDA graph metadata can be context-free by construction; do not
++        # reinterpret synthetic q_len=1 decode graphs as true prefills.
++        return False
++
++    is_stream_capturing = getattr(torch.cuda, "is_current_stream_capturing", None)
++    if is_stream_capturing is not None:
++        try:
++            if is_stream_capturing():
++                return False
++        except RuntimeError:
++            pass
++
++    query_lens = (
++        decode_metadata.qo_indptr[1 : plugin_metadata.num_decodes + 1]
++        - decode_metadata.qo_indptr[: plugin_metadata.num_decodes]
++    ).to("cpu")
++    seq_lens = decode_metadata.seq_lens[: plugin_metadata.num_decodes].to("cpu")
++    return bool(torch.all(seq_lens == query_lens).item())
++
++
+ class MLAAttentionImplPluginModeMethods:
+     """
+     Container class for plugin mode methods.
+@@ -566,8 +603,14 @@ class MLAAttentionImplPluginModeMethods:
+ 
+         kv_buffer = kv_c_and_k_pe_cache.unsqueeze(2)
+ 
++        atom_config = get_current_atom_config()
++        parallel_config = atom_config.parallel_config
++        # DP-attention flattens attention groups, so the old DCP-only guard is
++        # not sufficient to decide whether MLA persistent decode is safe.
+         use_persistent_mode = not (
+-            self.dcp_world_size > 1 and self.kv_cache_dtype == "fp8"
++            atom_config.enable_dp_attention
++            or parallel_config.data_parallel_size > 1
++            or (self.dcp_world_size > 1 and self.kv_cache_dtype == "fp8")
+         )
+         if not use_persistent_mode:
+             work_meta_data = None
+@@ -610,6 +653,93 @@ class MLAAttentionImplPluginModeMethods:
+             o = o[:, :: self.head_repeat_factor, :]
+         return o, None
+ 
++    def _should_use_decode_flash_fallback_plugin_mode(
++        self, q, kv_c_and_k_pe_cache, attn_metadata
++    ) -> bool:
++        decode_metadata = attn_metadata.plugin_metadata.decode
++        if decode_metadata is None:
++            return False
++        if not _is_fp8_attention_tensor_dtype(q.dtype):
++            return False
++        if self.dcp_world_size > 1:
++            return False
++        if decode_metadata.max_qo_len != 1:
++            return False
++        if not _is_fp8_attention_tensor_dtype(kv_c_and_k_pe_cache.dtype):
++            return False
++        if gather_kv_b_proj is None:
++            return False
++        return q.shape[1] * self.head_repeat_factor in (32, 64)
++
++    def _forward_decode_flash_fallback_plugin_mode(
++        self,
++        q,
++        kv_c_and_k_pe_cache,
++        attn_metadata,
++        layer,
++        output,
++    ) -> None:
++        decode_metadata = attn_metadata.plugin_metadata.decode
++        assert decode_metadata is not None
++
++        if self.head_repeat_factor > 1:
++            q = q.repeat_interleave(self.head_repeat_factor, dim=1)
++
++        seq_lens = decode_metadata.seq_lens
++        num_reqs = seq_lens.shape[0]
++        cu_seqlens_k = torch.empty(
++            num_reqs + 1, dtype=torch.int32, device=seq_lens.device
++        )
++        cu_seqlens_k[0] = 0
++        torch.cumsum(seq_lens, dim=0, dtype=cu_seqlens_k.dtype, out=cu_seqlens_k[1:])
++
++        total_kv = int(cu_seqlens_k[-1].item())
++        max_seqlen_k = int(seq_lens.max().item())
++        k_full = torch.empty(
++            (total_kv, q.shape[1], self.qk_head_dim),
++            device=q.device,
++            dtype=self.dtype,
++        )
++        v_full = torch.empty(
++            (total_kv, q.shape[1], self.v_head_dim),
++            device=q.device,
++            dtype=self.dtype,
++        )
++
++        if gather_kv_b_proj is None:
++            raise RuntimeError(
++                "AITER gather_kv_b_proj is required for decode flash fallback"
++            )
++
++        gather_kv_b_proj(
++            kv_c_and_k_pe_cache,
++            layer._k_scale,
++            decode_metadata.paged_kv_indptr,
++            decode_metadata.paged_kv_indices,
++            cu_seqlens_k,
++            self.kv_b_proj.weight,
++            self.kv_b_proj.weight_scale,
++            k_full,
++            v_full,
++            weight_preshuffle=True,
++        )
++
++        attn_out = self._flash_attn_varlen_diff_headdims(
++            q=q,
++            k=k_full,
++            v=v_full,
++            cu_seqlens_q=decode_metadata.qo_indptr,
++            cu_seqlens_k=cu_seqlens_k,
++            max_seqlen_q=decode_metadata.max_qo_len,
++            max_seqlen_k=max_seqlen_k,
++            softmax_scale=self.scale,
++            causal=True,
++            return_softmax_lse=False,
++        )
++        if self.head_repeat_factor > 1:
++            attn_out = attn_out[:, :: self.head_repeat_factor, :]
++        output.copy_(attn_out.flatten(start_dim=-2))
++
+     def forward_impl_plugin_mode(
+         self,
+         layer,
+@@ -673,6 +803,27 @@ class MLAAttentionImplPluginModeMethods:
+         has_decode = attn_metadata.plugin_metadata.num_decodes > 0
+         has_prefill = attn_metadata.plugin_metadata.num_prefills > 0
+         num_decode_tokens = attn_metadata.plugin_metadata.num_decode_tokens
++        prefill_metadata = attn_metadata.plugin_metadata.prefill
++
++        if has_decode and _decode_slice_has_no_cached_context(attn_metadata):
++            from atom.plugin.attention import AiterMLACommonPrefillMetadataForPluginMode
++
++            plugin_metadata = attn_metadata.plugin_metadata
++            prefill_metadata = AiterMLACommonPrefillMetadataForPluginMode(
++                block_table=attn_metadata.block_tables[: plugin_metadata.num_reqs, ...],
++                query_start_loc=plugin_metadata.query_start_loc,
++                max_query_len=plugin_metadata.max_query_len,
++            )
++            logger.info(
++                "Coercing context-free decode slice onto plugin MLA prefill path: "
++                "num_decodes=%d num_prefills=%d num_decode_tokens=%d",
++                plugin_metadata.num_decodes,
++                plugin_metadata.num_prefills,
++                plugin_metadata.num_decode_tokens,
++            )
++            has_decode = False
++            has_prefill = True
++            num_decode_tokens = 0
+ 
+         positions = None
+         if self._is_vllm_forward_context_available():
+@@ -734,7 +885,25 @@ class MLAAttentionImplPluginModeMethods:
+         if fp8_attention:
+             kv_cache = kv_cache.view(current_platform.fp8_dtype())
+ 
++        atom_forward_context = get_atom_forward_context()
++        if os.getenv("ATOM_SMOKE_SKIP_PLUGIN_MLA", "0").lower() == "1":
++            logger.warning(
++                "Skipping plugin MLA compute for smoke batch: "
++                "is_dummy_run=%s has_prefill=%s has_decode=%s "
++                "num_decode_tokens=%d num_actual_toks=%d",
++                atom_forward_context.context.is_dummy_run,
++                has_prefill,
++                has_decode,
++                num_decode_tokens,
++                num_actual_toks,
++            )
++            output_padded.zero_()
++            return output_padded
++
+         if has_prefill:
++            assert prefill_metadata is not None
++            original_prefill_metadata = attn_metadata.plugin_metadata.prefill
++            attn_metadata.plugin_metadata.prefill = prefill_metadata
+             self._forward_prefill_plugin_mode(
+                 prefill_q,
+                 prefill_k_c_normed,
+@@ -744,9 +913,40 @@ class MLAAttentionImplPluginModeMethods:
+                 layer._k_scale,
+                 output=output[num_decode_tokens:],
+             )
++            attn_metadata.plugin_metadata.prefill = original_prefill_metadata
+ 
+         if has_decode:
+             assert attn_metadata.plugin_metadata.decode is not None
++            logger.info(
++                "Plugin MLA decode slice: num_decode_tokens=%d max_qo_len=%d "
++                "raw_heads=%d effective_heads=%d head_repeat_factor=%d",
++                num_decode_tokens,
++                attn_metadata.plugin_metadata.decode.max_qo_len,
++                decode_q.shape[1],
++                decode_q.shape[1] * self.head_repeat_factor,
++                self.head_repeat_factor,
++            )
++            if self._should_use_decode_flash_fallback_plugin_mode(
++                decode_q, kv_cache, attn_metadata
++            ):
++                logger.info(
++                    "Using flash-attn fallback for plugin MLA decode: "
++                    "num_decode_tokens=%d max_qo_len=%d q_dtype=%s kv_dtype=%s "
++                    "effective_heads=%d",
++                    num_decode_tokens,
++                    attn_metadata.plugin_metadata.decode.max_qo_len,
++                    decode_q.dtype,
++                    kv_cache.dtype,
++                    decode_q.shape[1] * self.head_repeat_factor,
++                )
++                self._forward_decode_flash_fallback_plugin_mode(
++                    decode_q,
++                    kv_cache,
++                    attn_metadata,
++                    layer,
++                    output=output[:num_decode_tokens],
++                )
++                return output_padded
+ 
+             decode_q_nope, decode_q_pe = decode_q.split(
+                 [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1
+@@ -964,6 +1164,8 @@ def MLAAttentionImplDecoratorForPluginMode(cls):
+         "_compute_prefill_context_plugin_mode",
+         "_forward_prefill_plugin_mode",
+         "_forward_decode_plugin_mode",
++        "_should_use_decode_flash_fallback_plugin_mode",
++        "_forward_decode_flash_fallback_plugin_mode",
+         "forward_impl_plugin_mode",
+         "do_kv_cache_update",
+     ]
+diff --git a/atom/plugin/config.py b/atom/plugin/config.py
+index 82aca61..6d0e98d 100644
+--- a/atom/plugin/config.py
++++ b/atom/plugin/config.py
+@@ -35,6 +35,13 @@ class PluginConfig:
+     sglang_port_args: Any = None
+ 
+ 
++def _normalize_vllm_cache_dtype(cache_dtype: str) -> str:
++    # vLLM uses "bfloat16" in CacheConfig, while ATOM expects "bf16".
++    if cache_dtype == "bfloat16":
++        return "bf16"
++    return cache_dtype
++
++
+ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
+     from atom.config import Config, CompilationConfig
+ 
+@@ -92,7 +99,7 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
+         parallel_config=vllm_parallel_config,
+         kv_cache_block_size=vllm_cache_config.block_size,
+         num_kvcache_blocks=vllm_cache_config.num_gpu_blocks,
+-        kv_cache_dtype=vllm_cache_config.cache_dtype,
++        kv_cache_dtype=_normalize_vllm_cache_dtype(vllm_cache_config.cache_dtype),
+         enable_prefix_caching=vllm_cache_config.enable_prefix_caching,
+         port=None,
+         torch_profiler_dir=None,
+diff --git a/atom/plugin/vllm/models/kimi_k25.py b/atom/plugin/vllm/models/kimi_k25.py
+index 47cfb9c..ac32088 100644
+--- a/atom/plugin/vllm/models/kimi_k25.py
++++ b/atom/plugin/vllm/models/kimi_k25.py
+@@ -1,3 +1,5 @@
++import logging
++import os
+ from typing import Any, Iterable, Optional, Union
+ 
+ import torch
+@@ -20,7 +22,11 @@ from atom.model_config.kimi_k25 import KimiK25Config
+ from atom.model_loader.loader import WeightsMapper, load_model_in_plugin_mode
+ from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
+ from atom.model_ops.layernorm import RMSNorm
+-from atom.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model
++from atom.models.deepseek_v2 import (
++    DeepseekV2DecoderLayer,
++    DeepseekV2Model,
++    _parse_layer_skip_set,
++)
+ from atom.models.utils import (
+     IntermediateTensors,
+     PPMissingLayer,
+@@ -31,6 +37,8 @@ from atom.models.utils import (
+ from atom.plugin.vllm.model_wrapper import ATOMForConditionalGeneration
+ from atom.utils.decorators import support_torch_compile
+ 
++logger = logging.getLogger("atom")
++
+ 
+ @support_torch_compile
+ class KimiK25Model(DeepseekV2Model):
+@@ -48,6 +56,19 @@ class KimiK25Model(DeepseekV2Model):
+         self.config = config
+ 
+         self.vocab_size = config.vocab_size
++        self._kimi_skip_layers = _parse_layer_skip_set(
++            os.getenv("ATOM_KIMI_SKIP_LAYERS", "")
++        )
++        self._kimi_skip_max_tokens = int(os.getenv("ATOM_KIMI_SKIP_MAX_TOKENS", "8"))
++        self._kimi_skip_static = os.getenv("ATOM_KIMI_SKIP_STATIC", "0") == "1"
++        if self._kimi_skip_layers:
++            logger.warning(
++                "[kimi-layer-skip] active layers=%s max_tokens=%s static=%s; "
++                "non-submit adaptive-depth probe only",
++                sorted(self._kimi_skip_layers),
++                self._kimi_skip_max_tokens,
++                self._kimi_skip_static,
++            )
+ 
+         if get_pp_group().is_first_rank:
+             self.embed_tokens = VocabParallelEmbedding(
+diff --git a/atom/utils/decode_profile.py b/atom/utils/decode_profile.py
+new file mode 100644
+index 0000000..d0918f6
+--- /dev/null
++++ b/atom/utils/decode_profile.py
+@@ -0,0 +1,227 @@
++# SPDX-License-Identifier: MIT
++# Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
++
++"""Default-off decode path timing helpers.
++
++This module intentionally keeps measurement lightweight when enabled and has no
++runtime effect unless ``ATOM_DECODE_PROFILE=1`` is present.
++"""
++
++from __future__ import annotations
++
++from collections import defaultdict
++import logging
++import os
++import time
++from typing import Any, Callable
++
++import torch
++
++logger = logging.getLogger("atom")
++
++
++def _env_flag(name: str, default: str = "0") -> bool:
++    return os.getenv(name, default).lower() in ("1", "true", "yes", "on")
++
++
++def _env_int(name: str, default: int) -> int:
++    value = os.getenv(name)
++    if not value:
++        return default
++    try:
++        return int(value)
++    except ValueError:
++        return default
++
++
++def _env_float(name: str, default: float) -> float:
++    value = os.getenv(name)
++    if not value:
++        return default
++    try:
++        return float(value)
++    except ValueError:
++        return default
++
++
++_ENABLED = _env_flag("ATOM_DECODE_PROFILE")
++_LOG_EVERY = max(1, _env_int("ATOM_DECODE_PROFILE_LOG_EVERY", 512))
++_LOG_SECONDS = max(0.1, _env_float("ATOM_DECODE_PROFILE_LOG_SECONDS", 5.0))
++_MAX_PENDING = max(32, _env_int("ATOM_DECODE_PROFILE_MAX_PENDING", 4096))
++_MAX_ROWS = max(1, _env_int("ATOM_DECODE_PROFILE_MAX_ROWS", 16))
++_RANK = (
++    os.getenv("RANK")
++    or os.getenv("LOCAL_RANK")
++    or os.getenv("ATOM_DP_RANK_LOCAL")
++    or os.getenv("ATOM_DP_RANK")
++    or "?"
++)
++
++_pending: list[tuple[str, str, torch.cuda.Event, torch.cuda.Event]] = []
++_stats: dict[tuple[str, str], dict[str, float]] = defaultdict(
++    lambda: {"calls": 0.0, "total_ms": 0.0, "max_ms": 0.0}
++)
++_ready_since_log = 0
++_dropped_pending = 0
++_last_log = time.monotonic()
++_enabled_logged = False
++
++
++def enabled() -> bool:
++    return _ENABLED
++
++
++def _in_cuda_graph_capture() -> bool:
++    is_capturing = getattr(torch.cuda, "is_current_stream_capturing", None)
++    if not callable(is_capturing):
++        return False
++    try:
++        return bool(is_capturing())
++    except Exception:
++        return False
++
++
++def _in_torch_compile() -> bool:
++    compiler = getattr(torch, "compiler", None)
++    is_compiling = getattr(compiler, "is_compiling", None)
++    if callable(is_compiling):
++        try:
++            return bool(is_compiling())
++        except Exception:
++            pass
++
++    dynamo = getattr(torch, "_dynamo", None)
++    is_compiling = getattr(dynamo, "is_compiling", None)
++    if callable(is_compiling):
++        try:
++            return bool(is_compiling())
++        except Exception:
++            return False
++    return False
++
++
++def _meta_text(meta: dict[str, Any] | None) -> str:
++    if not meta:
++        return "-"
++    parts = []
++    for key in sorted(meta):
++        val = meta[key]
++        if isinstance(val, torch.Tensor):
++            val = tuple(val.shape)
++        parts.append(f"{key}={val}")
++    return ",".join(parts)
++
++
++def _record_stat(name: str, meta: str, elapsed_ms: float) -> None:
++    global _ready_since_log
++    st = _stats[(name, meta)]
++    st["calls"] += 1.0
++    st["total_ms"] += elapsed_ms
++    st["max_ms"] = max(st["max_ms"], elapsed_ms)
++    _ready_since_log += 1
++
++
++def _drain_pending() -> None:
++    global _pending, _dropped_pending
++    if not _pending:
++        return
++    if _in_cuda_graph_capture():
++        return
++
++    remaining = []
++    for name, meta, start, end in _pending:
++        if end.query():
++            _record_stat(name, meta, start.elapsed_time(end))
++        else:
++            remaining.append((name, meta, start, end))
++
++    if len(remaining) > _MAX_PENDING:
++        drop = len(remaining) - _MAX_PENDING
++        _dropped_pending += drop
++        remaining = remaining[drop:]
++    _pending = remaining
++
++
++def _maybe_log(force: bool = False) -> None:
++    global _ready_since_log, _last_log, _enabled_logged
++    if _in_cuda_graph_capture():
++        return
++    now = time.monotonic()
++    if not force and _ready_since_log < _LOG_EVERY and now - _last_log < _LOG_SECONDS:
++        return
++    if not _enabled_logged:
++        logger.info(
++            "[decode-profile] enabled rank=%s log_every=%d log_seconds=%.2f",
++            _RANK,
++            _LOG_EVERY,
++            _LOG_SECONDS,
++        )
++        _enabled_logged = True
++
++    rows = sorted(
++        _stats.items(),
++        key=lambda item: item[1]["total_ms"],
++        reverse=True,
++    )[:_MAX_ROWS]
++    if not rows:
++        return
++
++    lines = [
++        "[decode-profile] rank=%s rows=%d pending=%d dropped=%d"
++        % (_RANK, len(rows), len(_pending), _dropped_pending)
++    ]
++    for (name, meta), st in rows:
++        calls = max(st["calls"], 1.0)
++        lines.append(
++            "%s{%s}: calls=%d avg=%.4fms max=%.4fms total=%.2fms"
++            % (
++                name,
++                meta,
++                int(st["calls"]),
++                st["total_ms"] / calls,
++                st["max_ms"],
++                st["total_ms"],
++            )
++        )
++    logger.info(" | ".join(lines))
++    _ready_since_log = 0
++    _last_log = now
++
++
++def record_cuda(name: str, meta: dict[str, Any] | None, fn: Callable[[], Any]) -> Any:
++    if not _ENABLED:
++        return fn()
++    if not torch.cuda.is_available():
++        return fn()
++    if _in_torch_compile():
++        return fn()
++    if _in_cuda_graph_capture():
++        return fn()
++
++    meta_s = _meta_text(meta)
++    start = torch.cuda.Event(enable_timing=True)
++    end = torch.cuda.Event(enable_timing=True)
++    start.record()
++    result = fn()
++    end.record()
++    _pending.append((name, meta_s, start, end))
++    _drain_pending()
++    _maybe_log()
++    return result
++
++
++def record_cpu_elapsed(name: str, meta: dict[str, Any] | None, elapsed_ms: float) -> None:
++    if not _ENABLED:
++        return
++    _record_stat(name, _meta_text(meta), elapsed_ms)
++    _drain_pending()
++    _maybe_log()
++
++
++def record_cpu(name: str, meta: dict[str, Any] | None, fn: Callable[[], Any]) -> Any:
++    if not _ENABLED:
++        return fn()
++    start = time.perf_counter()
++    result = fn()
++    record_cpu_elapsed(name, meta, (time.perf_counter() - start) * 1000.0)
++    return result
+diff --git a/atom/utils/envs.py b/atom/utils/envs.py
+index 640090c..ecd0e72 100644
+--- a/atom/utils/envs.py
++++ b/atom/utils/envs.py
+@@ -67,6 +67,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_TORCH_PROFILER_DIR": lambda: os.getenv("ATOM_TORCH_PROFILER_DIR", None),
+     "ATOM_PROFILER_MORE": lambda: os.getenv("ATOM_PROFILER_MORE", "0") == "1",
+     "ATOM_LOG_MORE": lambda: int(os.getenv("ATOM_LOG_MORE", "0")) != 0,
++    "ATOM_DECODE_PROFILE": lambda: os.getenv("ATOM_DECODE_PROFILE", "0") == "1",
+     # RTL (rocm-trace-lite) GPU kernel tracing — set to output directory to enable.
+     # When set, the server launch is wrapped with `rtl trace` to collect per-kernel
+     # GPU timestamps for both prefill and decode phases.
+@@ -92,6 +93,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
+         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
+     ),
++    # MORI expert-parallel handle sizing.
++    # This is separate from max_num_batched_tokens and only controls the
++    # dispatch/combine handle's per-DP-rank token budget during setup.
++    "ATOM_MORI_MAX_NUM_TOKENS_PER_DP_RANK": lambda: int(
++        os.getenv("ATOM_MORI_MAX_NUM_TOKENS_PER_DP_RANK", "16384")
++    ),
+     # --- MTP (relaxed mtp for quantized mtp) ---
+     "ATOM_ENABLE_RELAXED_MTP": lambda: os.getenv("ATOM_ENABLE_RELAXED_MTP", "0").lower()
+     == "1",

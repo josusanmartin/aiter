@@ -1,0 +1,4 @@
+conc,tp,gpu_count,event_id,timestamp_utc,throughput_per_gpu_tok_s,output_throughput_tok_s,total_throughput_tok_s,interactivity_tok_s_user,median_ttft_s,median_tpot_ms,median_e2e_s,p99_e2e_s,gsm8k_metric,status
+4,4,4,efc311709cc34f1e860113b729f6a8bd,2026-05-04T00:13:47Z,861.09,382.71,3444.37,106.342,1.094,9.404,10.715,,0.9340,submitted_misses_perf_gates
+32,4,4,9e5ec1ed00bc4defa28f3a789a642266,2026-05-04T00:06:44Z,2751.68,1222.97,11006.73,46.368,4.551,21.567,26.694,,0.9333,submitted_misses_perf_gates
+128,4,4,5765539b5d3546b7981d04085088c621,2026-05-16T01:42:03Z,4398.16,1954.74,17592.65,20.706,17.285,48.295,67.006,67.865,0.9333,submitted_misses_perf_gates
