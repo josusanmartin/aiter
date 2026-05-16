@@ -1,0 +1,48 @@
+{
+  "total_input_tokens": 10485760,
+  "request_throughput": 1.908924524993811,
+  "output_throughput": 1954.7387135936624,
+  "total_token_throughput": 17592.64842234296,
+  "mean_ttft_ms": 17539.30331137526,
+  "median_ttft_ms": 17285.273402929306,
+  "p99_ttft_ms": 33930.15993305482,
+  "mean_tpot_ms": 48.37564437794227,
+  "median_tpot_ms": 48.295088468314326,
+  "p99_tpot_ms": 64.46539569908765,
+  "mean_itl_ms": 48.32840275539496,
+  "median_itl_ms": 32.107444014400244,
+  "p99_itl_ms": 38.57917310670021,
+  "mean_e2el_ms": 67027.5875100102,
+  "median_e2el_ms": 67006.34176563472,
+  "p99_e2el_ms": 67865.2157509001,
+  "benchmark_args": {
+    "model": "amd/Kimi-K2.5-MXFP4",
+    "backend": "vllm",
+    "base_url": "http://127.0.0.1:8060",
+    "dataset_name": "random",
+    "random_input_len": 8192,
+    "random_output_len": 1024,
+    "random_range_ratio": 1.0,
+    "num_prompts": 1280,
+    "max_concurrency": 128,
+    "request_rate": "inf"
+  },
+  "tput_per_gpu": 4398.16210558574,
+  "mi355x_num_gpus": 4,
+  "interactivity": 20.706039303687884,
+  "baseline": {
+    "baseline_median_e2e": 24500,
+    "baseline_tput_per_gpu": 5300,
+    "baseline_median_intvty": 35
+  },
+  "accuracy": {
+    "gsm8k_metric": 0.9333
+  },
+  "accuracy_validation": {
+    "status": "PASSED",
+    "baselines": {
+      "gsm8k_metric": 0.9325
+    },
+    "tolerance": 0.0
+  }
+}
